@@ -144,8 +144,29 @@ const Playback* playback_for(const DiscImage& image, const std::vector<Playback>
     return nullptr;
 }
 
+std::vector<std::string> flag_tokens(const std::string& text) {
+    std::vector<std::string> tokens;
+    std::string current;
+    for (const char character : text) {
+        if (character == ' ' || character == '\t') {
+            if (!current.empty()) {
+                tokens.push_back(current);
+                current.clear();
+            }
+            continue;
+        }
+        current.push_back(character);
+    }
+    if (!current.empty()) {
+        tokens.push_back(current);
+    }
+    std::sort(tokens.begin(), tokens.end());
+    tokens.erase(std::unique(tokens.begin(), tokens.end()), tokens.end());
+    return tokens;
+}
+
 bool playback_differs(const Playback& left, const Playback& right) {
-    if (left.type != right.type || left.flags != right.flags || left.isrc != right.isrc ||
+    if (left.type != right.type || flag_tokens(left.flags) != flag_tokens(right.flags) || left.isrc != right.isrc ||
         left.has_index00 != right.has_index00 || left.generated_pregap != right.generated_pregap ||
         left.generated_postgap != right.generated_postgap || left.index01 != right.index01 ||
         left.extras.size() != right.extras.size()) {

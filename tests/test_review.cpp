@@ -704,3 +704,36 @@ TEST_CASE("the boot file is the version named by system cnf") {
     CHECK(host[0x10] == 0x40);
     CHECK(host[0x13] == 0x80);
 }
+
+TEST_CASE("cue flags match by token rather than source order") {
+    const auto dir = psd::test::make_temp_dir("flag_order");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto cue_bytes = psd::test::must(psd::read_binary_file(disc.cue_path));
+    std::string text(cue_bytes.begin(), cue_bytes.end());
+    const auto track = text.find("TRACK 02");
+    REQUIRE(track != std::string::npos);
+    const auto line = text.find('\n', track);
+    REQUIRE(line != std::string::npos);
+    auto first = text;
+    first.insert(line + 1, "    FLAGS DCP PRE\n");
+    auto second = text;
+    second.insert(line + 1, "    FLAGS PRE DCP\n");
+    auto third = text;
+    third.insert(line + 1, "    FLAGS DCP\n");
+    const auto parent = disc.cue_path.parent_path();
+    psd::test::must(psd::write_binary_file(parent / "first.cue", std::vector<std::uint8_t>(first.begin(), first.end())));
+    psd::test::must(psd::write_binary_file(parent / "second.cue", std::vector<std::uint8_t>(second.begin(), second.end())));
+    psd::test::must(psd::write_binary_file(parent / "third.cue", std::vector<std::uint8_t>(third.begin(), third.end())));
+    const auto same = psd::test::must(psd::verify_discs(parent / "first.cue", parent / "second.cue", 4));
+    CHECK(same.match);
+    CHECK(same.differing_bytes == 0);
+    CHECK(same.sha256_original == same.sha256_rebuilt);
+    const auto different = psd::test::must(psd::verify_discs(parent / "first.cue", parent / "third.cue", 4));
+    CHECK_FALSE(different.match);
+    auto repeated = text;
+    repeated.insert(line + 1, "    FLAGS DCP DCP PRE\n");
+    psd::test::must(psd::write_binary_file(parent / "repeated.cue", std::vector<std::uint8_t>(repeated.begin(), repeated.end())));
+    const auto redundant = psd::test::must(psd::verify_discs(parent / "first.cue", parent / "repeated.cue", 4));
+    CHECK(redundant.match);
+    CHECK(redundant.differing_bytes == 0);
+}
