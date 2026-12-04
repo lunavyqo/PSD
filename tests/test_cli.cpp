@@ -3,15 +3,32 @@
 
 #include <doctest/doctest.h>
 
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-
-#include <string>
-#include <vector>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <cstdint>
+#include <mach-o/dyld.h>
+#endif
+#endif
 
 namespace {
+
+struct CommandResult {
+    int code = 1;
+    std::string output;
+};
+
+#if defined(_WIN32)
 
 std::filesystem::path psd_executable() {
     std::wstring buffer(32768, L'\0');
@@ -22,11 +39,6 @@ std::filesystem::path psd_executable() {
     buffer.resize(length);
     return std::filesystem::path(buffer).parent_path() / "psd.exe";
 }
-
-struct CommandResult {
-    int code = 1;
-    std::string output;
-};
 
 CommandResult run_psd(const std::vector<std::wstring>& args) {
     const auto exe = psd_executable();
@@ -74,6 +86,81 @@ CommandResult run_psd(const std::vector<std::wstring>& args) {
     result.code = static_cast<int>(code);
     return result;
 }
+
+#else
+
+std::filesystem::path psd_executable() {
+#if defined(__linux__)
+    std::string buffer(4096, '\0');
+    const auto length = ::readlink("/proc/self/exe", buffer.data(), buffer.size() - 1);
+    if (length < 0) {
+        throw std::runtime_error("failed to locate the test executable");
+    }
+    buffer.resize(static_cast<std::size_t>(length));
+    return std::filesystem::path(buffer).parent_path() / "psd";
+#elif defined(__APPLE__)
+    char buffer[4096];
+    std::uint32_t size = sizeof(buffer);
+    if (_NSGetExecutablePath(buffer, &size) != 0) {
+        throw std::runtime_error("failed to locate the test executable");
+    }
+    return std::filesystem::path(buffer).parent_path() / "psd";
+#else
+    throw std::runtime_error("failed to locate the test executable");
+#endif
+}
+
+std::string narrow(const std::wstring& value) { return std::filesystem::path(value).string(); }
+
+CommandResult run_psd(const std::vector<std::wstring>& args) {
+    int pipes[2];
+    if (::pipe(pipes) != 0) {
+        throw std::runtime_error("failed to create a pipe");
+    }
+    const auto pid = ::fork();
+    if (pid < 0) {
+        ::close(pipes[0]);
+        ::close(pipes[1]);
+        throw std::runtime_error("failed to start psd");
+    }
+    const auto exe = psd_executable();
+    if (pid == 0) {
+        ::dup2(pipes[1], STDOUT_FILENO);
+        ::dup2(pipes[1], STDERR_FILENO);
+        ::close(pipes[0]);
+        ::close(pipes[1]);
+        std::vector<std::string> storage;
+        storage.push_back(exe.string());
+        for (const auto& arg : args) {
+            storage.push_back(narrow(arg));
+        }
+        std::vector<char*> argv;
+        argv.reserve(storage.size() + 1);
+        for (auto& stored : storage) {
+            argv.push_back(stored.data());
+        }
+        argv.push_back(nullptr);
+        ::execv(storage[0].c_str(), argv.data());
+        _exit(127);
+    }
+    ::close(pipes[1]);
+    CommandResult result;
+    char chunk[4096];
+    while (true) {
+        const auto count = ::read(pipes[0], chunk, sizeof(chunk));
+        if (count <= 0) {
+            break;
+        }
+        result.output.append(chunk, chunk + count);
+    }
+    ::close(pipes[0]);
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    result.code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    return result;
+}
+
+#endif
 
 }  // namespace
 
