@@ -82,7 +82,8 @@ add_library(psd_core STATIC
     src/disc/psx_exe.cpp
     src/disc/manifest.cpp
     src/disc/extractor.cpp
-    src/disc/verifier.cpp)
+    src/disc/verifier.cpp
+    src/disc/builder.cpp)
 target_include_directories(psd_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(psd_core
     PUBLIC fmt::fmt
@@ -104,7 +105,8 @@ add_executable(psd_tests
     tests/test_psx_exe.cpp
     tests/test_manifest.cpp
     tests/test_extractor.cpp
-    tests/test_verifier.cpp)
+    tests/test_verifier.cpp
+    tests/test_roundtrip.cpp)
 target_include_directories(psd_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 target_link_libraries(psd_tests PRIVATE psd_core doctest::doctest nlohmann_json::nlohmann_json psd_warnings)
 
