@@ -1,4 +1,5 @@
 #include "psd/binary_io.hpp"
+#include "psd/builder.hpp"
 #include "psd/cdrom_sector.hpp"
 #include "psd/disc_image.hpp"
 #include "psd/extractor.hpp"
@@ -6,6 +7,7 @@
 #include "psd/manifest.hpp"
 #include "psd/sha256.hpp"
 #include "psd/util.hpp"
+#include "psd/verifier.hpp"
 #include "synthetic_disc.hpp"
 #include "test_support.hpp"
 
@@ -190,6 +192,10 @@ TEST_CASE("overlapping files stay extractable on raw and cooked discs") {
     const auto raw_manifest = psd::test::must(psd::load_manifest(raw_out / "disc.json"));
     CHECK(extraction_mode(raw_manifest, "README.TXT") == "raw_2352");
     CHECK(extraction_mode(raw_manifest, "OVERLAP") == "raw_2352");
+    const auto rebuilt = psd::test::must(psd::build_disc(raw_out / "disc.json", dir / "raw-rebuilt"));
+    const auto report = psd::test::must(psd::verify_discs(raw_dir / disc.cue_path.filename(), rebuilt, 10));
+    CHECK(report.match);
+    CHECK(report.differing_bytes == 0);
 
     auto iso_bytes = psd::test::must(psd::read_binary_file(disc.iso_path));
     const auto iso_at = static_cast<std::size_t>(root_lba) * 2048U;
