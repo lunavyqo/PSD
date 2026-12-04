@@ -28,6 +28,8 @@ struct CueTrack {
     std::uint32_t sector_size = 0;
     std::uint32_t sector_count = 0;
     std::uint32_t pregap_sectors = 0;
+    std::string pregap_command;
+    std::string postgap_command;
     std::uint64_t byte_offset = 0;
     std::uint64_t byte_length = 0;
 };

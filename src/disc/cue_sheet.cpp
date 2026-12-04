@@ -56,13 +56,16 @@ Result<std::uint32_t> cue_msf_to_sectors(std::string_view text) {
             return Error{"invalid cue MSF '" + trimmed + "'"};
         }
         any = true;
+        if (current > 999U) {
+            return Error{"cue MSF is out of range '" + trimmed + "'"};
+        }
         current = (current * 10U) + static_cast<std::uint32_t>(character - '0');
     }
     if (!any || field != 2) {
         return Error{"invalid cue MSF '" + trimmed + "'"};
     }
     fields[2] = current;
-    if (fields[1] >= 60U || fields[2] >= 75U) {
+    if (fields[0] > 99U || fields[1] >= 60U || fields[2] >= 75U) {
         return Error{"cue MSF is out of range '" + trimmed + "'"};
     }
     return ((fields[0] * 60U) + fields[1]) * 75U + fields[2];
@@ -80,6 +83,10 @@ Result<std::uint32_t> sector_size_for_track_type(std::string_view type) {
 }
 
 Result<CueSheet> parse_cue_text(std::string_view text, const std::filesystem::path& cue_directory) {
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.remove_prefix(3);
+    }
     CueSheet sheet;
     int current_file = -1;
     int current_track = -1;
@@ -103,8 +110,20 @@ Result<CueSheet> parse_cue_text(std::string_view text, const std::filesystem::pa
         const auto rest = space == std::string::npos ? std::string_view{} : std::string_view(body).substr(space);
         const auto argument = trim(rest);
         if (command == "REM" || command == "CATALOG" || command == "CDTEXTFILE" || command == "FLAGS" ||
-            command == "PERFORMER" || command == "SONGWRITER" || command == "TITLE" || command == "ISRC" ||
-            command == "PREGAP" || command == "POSTGAP") {
+            command == "PERFORMER" || command == "SONGWRITER" || command == "TITLE" || command == "ISRC") {
+            continue;
+        }
+        if (command == "PREGAP" || command == "POSTGAP") {
+            if (current_track < 0) {
+                return Error{command + " appears before TRACK"};
+            }
+            PSD_TRY(cue_msf_to_sectors(argument));
+            auto& track = sheet.tracks[static_cast<std::size_t>(current_track)];
+            if (command == "PREGAP") {
+                track.pregap_command = argument;
+            } else {
+                track.postgap_command = argument;
+            }
             continue;
         }
         if (command == "FILE") {
@@ -153,12 +172,18 @@ Result<CueSheet> parse_cue_text(std::string_view text, const std::filesystem::pa
             }
             const auto number_text = trim(argument.substr(0, split));
             const auto type = upper_copy(trim(argument.substr(split + 1)));
+            if (number_text.empty()) {
+                return Error{"invalid track number " + number_text};
+            }
             int number = 0;
             for (const char character : number_text) {
-                if (character < '0' || character > '9') {
+                if (character < '0' || character > '9' || number > 9) {
                     return Error{"invalid track number " + number_text};
                 }
                 number = (number * 10) + (character - '0');
+            }
+            if (number < 1 || number > 99) {
+                return Error{"invalid track number " + number_text};
             }
             PSD_TRY_ASSIGN(sector_size, sector_size_for_track_type(type));
             if (file_sector_size == 0) {
@@ -266,10 +291,16 @@ Result<void> write_cue_sheet(const CueSheet& sheet, const std::filesystem::path&
             out << "FILE \"" << name << "\" BINARY\n";
         }
         out << "  TRACK " << (track.number < 10 ? "0" : "") << track.number << ' ' << track.type << '\n';
+        if (!track.pregap_command.empty()) {
+            out << "    PREGAP " << track.pregap_command << '\n';
+        }
         if (track.has_index00) {
             out << "    INDEX 00 " << track.index00_msf << '\n';
         }
         out << "    INDEX 01 " << track.index01_msf << '\n';
+        if (!track.postgap_command.empty()) {
+            out << "    POSTGAP " << track.postgap_command << '\n';
+        }
     }
     const auto text = out.str();
     std::vector<std::uint8_t> bytes(text.begin(), text.end());
