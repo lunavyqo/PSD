@@ -27,6 +27,12 @@ struct OpenBin {
     std::fstream stream;
 };
 
+struct StoredRange {
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint32_t number = 0;
+};
+
 struct TemporaryOutputs {
     std::vector<std::filesystem::path> paths;
     ~TemporaryOutputs() {
@@ -37,18 +43,20 @@ struct TemporaryOutputs {
     }
 };
 
-std::filesystem::path unused_backup(const std::filesystem::path& final_path) {
-    for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
-        auto candidate = final_path;
-        candidate += attempt == 0U ? ".psd-newbak" : (".psd-newbak-" + std::to_string(attempt));
-        std::error_code error;
-        if (!std::filesystem::exists(candidate, error) && !error) {
-            return candidate;
-        }
+Result<std::filesystem::path> unused_backup(const std::filesystem::path& final_path) {
+    return find_unused_name(final_path, ".psd-newbak", ".psd-newbak-");
+}
+
+Result<std::filesystem::path> unused_temp(const std::filesystem::path& final_path) {
+    return create_unused_file(final_path, ".psd-tmp", ".psd-tmp-");
+}
+
+Result<void> refuse_directory(const std::filesystem::path& path) {
+    std::error_code error;
+    if (std::filesystem::is_directory(path, error)) {
+        return Error{"refusing to replace directory " + path.string()};
     }
-    auto candidate = final_path;
-    candidate += ".psd-newbak-last";
-    return candidate;
+    return {};
 }
 
 struct StagedOutput {
@@ -81,8 +89,18 @@ Result<void> publish_outputs(const std::vector<StagedOutput>& staged) {
             rollback();
             return Error{"failed to replace " + item.final_path.string()};
         }
+        auto directory = refuse_directory(item.final_path);
+        if (!directory.ok()) {
+            rollback();
+            return directory.error();
+        }
         if (moved.had_original) {
-            moved.backup = unused_backup(item.final_path);
+            auto backup = unused_backup(item.final_path);
+            if (!backup.ok()) {
+                rollback();
+                return backup.error();
+            }
+            moved.backup = std::move(backup.value());
             std::filesystem::rename(item.final_path, moved.backup, error);
             if (error) {
                 rollback();
@@ -410,7 +428,10 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             extra_audio = true;
         }
     }
-    const bool standalone_iso = manifest.source_format == "iso_2048" && !extra_audio;
+    const bool layout_needs_cue = extra_audio || data_track->pregap_sectors > 0 || !data_track->index00.empty() ||
+                                  data_track->file_lead_bytes > 0 || !data_track->pregap_command.empty() ||
+                                  !data_track->postgap_command.empty();
+    const bool standalone_iso = manifest.source_format == "iso_2048" && !layout_needs_cue;
     std::filesystem::path prefix = output;
     std::filesystem::path cue_path;
     if (standalone_iso) {
@@ -432,6 +453,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         }
     }
 
+    std::map<int, std::vector<StoredRange>> stored_ranges;
     std::vector<OpenBin> bins;
     for (const auto& track : manifest.tracks) {
         if (standalone_iso && !track.is_data) {
@@ -445,6 +467,18 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             }
         }
         const auto end = start + track.sector_count;
+        const auto range_start = static_cast<std::uint64_t>(start);
+        const auto range_end = range_start + static_cast<std::uint64_t>(track.sector_count);
+        if (track.file_lead_bytes > range_start * static_cast<std::uint64_t>(track.sector_size)) {
+            return Error{"file lead overlaps track " + std::to_string(track.number)};
+        }
+        auto& ranges = stored_ranges[track.file_group];
+        for (const auto& other : ranges) {
+            if (range_start < other.end && other.start < range_end) {
+                return Error{"track " + std::to_string(track.number) + " overlaps track " + std::to_string(other.number)};
+            }
+        }
+        ranges.push_back(StoredRange{range_start, range_end, track.number});
         auto* existing = find_group(bins, track.file_group);
         if (existing == nullptr) {
             OpenBin created;
@@ -500,11 +534,19 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         if (!std::filesystem::exists(path, error) || error) {
             return Error{"missing extracted file " + path.string()};
         }
-        for (const auto& bin : bins) {
-            if (std::filesystem::exists(bin.path, error) && std::filesystem::equivalent(bin.path, path, error)) {
+        auto conflicts = [&](const std::filesystem::path& destination) -> Result<void> {
+            if (destination.empty() || !std::filesystem::exists(destination, error) || error) {
+                return {};
+            }
+            if (std::filesystem::equivalent(destination, path, error) && !error) {
                 return Error{"refusing to overwrite input " + path.string()};
             }
+            return {};
+        };
+        for (const auto& bin : bins) {
+            PSD_TRY(conflicts(bin.path));
         }
+        PSD_TRY(conflicts(cue_path));
         return {};
     };
     PSD_TRY(require_input(manifest.system_area_file));
@@ -537,18 +579,123 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
     {
         std::error_code error;
         if (std::filesystem::exists(manifest_path) ) {
-            for (const auto& bin : bins) {
-                if (std::filesystem::exists(bin.path, error) && std::filesystem::equivalent(bin.path, manifest_path, error)) {
+            auto conflicts = [&](const std::filesystem::path& destination) -> Result<void> {
+                if (!destination.empty() && std::filesystem::exists(destination, error) &&
+                    std::filesystem::equivalent(destination, manifest_path, error) && !error) {
                     return Error{"refusing to overwrite the manifest"};
                 }
+                return {};
+            };
+            for (const auto& bin : bins) {
+                PSD_TRY(conflicts(bin.path));
+            }
+            PSD_TRY(conflicts(cue_path));
+        }
+    }
+
+    for (const auto& file : manifest.files) {
+        if (file.alias_of.empty()) {
+            continue;
+        }
+        const ManifestFile* primary = nullptr;
+        for (const auto& other : manifest.files) {
+            if (other.alias_of.empty() && other.host_path == file.alias_of) {
+                primary = &other;
+            }
+        }
+        if (primary == nullptr || primary->extents.size() != file.extents.size()) {
+            return Error{file.iso_path + " alias does not match " + file.alias_of};
+        }
+        for (std::size_t index = 0; index < file.extents.size(); ++index) {
+            const auto& alias_extent = file.extents[index];
+            const auto& primary_extent = primary->extents[index];
+            if (alias_extent.lba != primary_extent.lba || alias_extent.sector_count != primary_extent.sector_count ||
+                alias_extent.data_length != primary_extent.data_length ||
+                alias_extent.file_unit_size != primary_extent.file_unit_size ||
+                alias_extent.interleave_gap != primary_extent.interleave_gap) {
+                return Error{file.iso_path + " alias does not match " + file.alias_of};
             }
         }
     }
 
+    std::vector<std::uint8_t> covered(manifest.total_data_sectors, 0);
+    auto claim = [&](std::uint32_t lba, std::uint32_t count, std::uint8_t kind, const std::string& label) -> Result<void> {
+        if (count == 0) {
+            return {};
+        }
+        if (static_cast<std::uint64_t>(lba) + count > covered.size()) {
+            return Error{label + " extends past the data track at LBA " + std::to_string(lba)};
+        }
+        for (std::uint32_t index = 0; index < count; ++index) {
+            auto& cell = covered[lba + index];
+            if (kind == 3 && cell != 0) {
+                return Error{"gap overlaps another disc region at LBA " + std::to_string(lba + index)};
+            }
+            if (kind != 3 && cell == 1) {
+                return Error{label + " overlaps another disc region at LBA " + std::to_string(lba + index)};
+            }
+            if (cell == 0) {
+                cell = kind;
+            }
+        }
+        return {};
+    };
+    PSD_TRY(claim(0, std::min<std::uint32_t>(16U, manifest.total_data_sectors), 1, "system area"));
+    for (const auto lba : manifest.volume_descriptor_lbas) {
+        PSD_TRY(claim(lba, 1, 1, "volume descriptor"));
+    }
+    if (manifest.l_path_table_size > 0) {
+        PSD_TRY(claim(manifest.l_path_table_lba, div_ceil_u32(manifest.l_path_table_size, 2048U), 1, "L path table"));
+    }
+    if (manifest.m_path_table_size > 0 && manifest.m_path_table_lba != manifest.l_path_table_lba) {
+        PSD_TRY(claim(manifest.m_path_table_lba, div_ceil_u32(manifest.m_path_table_size, 2048U), 1, "M path table"));
+    }
+    for (const auto& directory : manifest.directories) {
+        PSD_TRY(claim(directory.lba, div_ceil_u32(directory.size, 2048U), 1, "directory " + directory.path));
+    }
+    for (const auto& file : manifest.files) {
+        if (!file.alias_of.empty() || file.extraction_mode == "track_span") {
+            continue;
+        }
+        for (const auto& extent : file.extents) {
+            for (std::uint32_t index = 0; index < extent.sector_count; ++index) {
+                const auto lba = file.extraction_mode == "data_2048"
+                                     ? interleaved_lba(extent.lba, index, extent.file_unit_size, extent.interleave_gap)
+                                     : extent.lba + index;
+                PSD_TRY(claim(lba, 1, 2, file.iso_path));
+            }
+        }
+    }
+    for (const auto& gap : manifest.gaps) {
+        PSD_TRY(claim(gap.start_lba, gap.count, 3, "gap"));
+    }
+    for (std::uint32_t lba = 0; lba < covered.size(); ++lba) {
+        if (covered[lba] == 0) {
+            return Error{"data sector " + std::to_string(lba) + " is missing from the manifest"};
+        }
+    }
+
+    for (const auto& bin : bins) {
+        PSD_TRY(refuse_directory(bin.path));
+    }
+    if (!standalone_iso) {
+        PSD_TRY(refuse_directory(cue_path));
+    }
+
     TemporaryOutputs temps;
+    struct StreamGuard {
+        std::vector<OpenBin>& bins;
+        ~StreamGuard() {
+            for (auto& bin : bins) {
+                if (bin.stream.is_open()) {
+                    bin.stream.close();
+                }
+            }
+        }
+    } streams{bins};
     for (auto& bin : bins) {
-        bin.temp_path = bin.path;
-        bin.temp_path += ".psd-tmp";
+        PSD_TRY_ASSIGN(temp_path, unused_temp(bin.path));
+        bin.temp_path = std::move(temp_path);
         temps.paths.push_back(bin.temp_path);
         bin.stream.open(bin.temp_path, std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
         if (!bin.stream) {
@@ -954,8 +1101,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         }
         sheet.tracks.push_back(std::move(cue));
     }
-    auto cue_temp = cue_path;
-    cue_temp += ".psd-tmp";
+    PSD_TRY_ASSIGN(cue_temp, unused_temp(cue_path));
     temps.paths.push_back(cue_temp);
     PSD_TRY(write_cue_sheet(sheet, cue_temp));
     staged.push_back(StagedOutput{cue_temp, cue_path});

@@ -836,3 +836,251 @@ TEST_CASE("audio listed before the data track does not steal a later file") {
     }
     CHECK(found);
 }
+
+TEST_CASE("an existing temporary neighbor is not reused") {
+    const auto dir = psd::test::make_temp_dir("temp_neighbor");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.iso_path, out, {}));
+    const std::vector<std::uint8_t> marker{'t', 'e', 'm', 'p'};
+    psd::test::must(psd::write_binary_file(out / "disc.json.psd-tmp", marker));
+    psd::test::must(psd::extract_disc(disc.iso_path, out, {}));
+    CHECK(psd::test::must(psd::read_binary_file(out / "disc.json.psd-tmp")) == marker);
+
+    const std::vector<std::uint8_t> bin_marker{'b', 'i', 'n'};
+    const std::vector<std::uint8_t> cue_marker{'c', 'u', 'e'};
+    psd::test::must(psd::write_binary_file(dir / "kept.bin.psd-tmp", bin_marker));
+    psd::test::must(psd::write_binary_file(dir / "kept.cue.psd-tmp", cue_marker));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    CHECK(psd::test::must(psd::read_binary_file(dir / "kept.bin.psd-tmp")) == bin_marker);
+    CHECK(psd::test::must(psd::read_binary_file(dir / "kept.cue.psd-tmp")) == cue_marker);
+}
+
+TEST_CASE("a directory is not replaced by a rebuilt image") {
+    const auto dir = psd::test::make_temp_dir("directory_dest");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    std::filesystem::create_directories(dir / "blocked.cue");
+    const std::vector<std::uint8_t> marker{'s', 't', 'a', 'y'};
+    psd::test::must(psd::write_binary_file(dir / "blocked.cue" / "keep.txt", marker));
+    const auto built = psd::build_disc(out / "disc.json", dir / "blocked");
+    CHECK_FALSE(built.ok());
+    CHECK(std::filesystem::is_directory(dir / "blocked.cue"));
+    CHECK(psd::test::must(psd::read_binary_file(dir / "blocked.cue" / "keep.txt")) == marker);
+}
+
+TEST_CASE("a missing data sector is rejected before an image is replaced") {
+    const auto dir = psd::test::make_temp_dir("missing_sector");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    bool removed = false;
+    for (auto gap = manifest.gaps.begin(); gap != manifest.gaps.end(); ++gap) {
+        if (gap->kind == "raw_blob") {
+            manifest.gaps.erase(gap);
+            removed = true;
+            break;
+        }
+    }
+    REQUIRE(removed);
+    psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
+    const std::vector<std::uint8_t> marker{'o', 'k'};
+    psd::test::must(psd::write_binary_file(dir / "kept.bin", marker));
+    const auto built = psd::build_disc(out / "disc.json", dir / "kept");
+    CHECK_FALSE(built.ok());
+    CHECK(psd::test::must(psd::read_binary_file(dir / "kept.bin")) == marker);
+}
+
+TEST_CASE("a one-track cooked image with a stored pregap stays a cue") {
+    const auto dir = psd::test::make_temp_dir("legacy_pregap");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    std::vector<std::uint8_t> cooked(5U * 2048U, 0);
+    cooked.insert(cooked.end(), iso.begin(), iso.end());
+    const auto layout = dir / "layout";
+    std::filesystem::create_directories(layout);
+    psd::test::must(psd::write_binary_file(layout / "data.bin", cooked));
+    const std::string cue =
+        "FILE \"data.bin\" BINARY\n"
+        "  TRACK 01 MODE1/2048\n"
+        "    INDEX 00 00:00:00\n"
+        "    INDEX 01 00:00:05\n";
+    psd::test::must(psd::write_binary_file(layout / "disc.cue", std::vector<std::uint8_t>(cue.begin(), cue.end())));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(layout / "disc.cue", out, {}));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    manifest.source_format = "iso_2048";
+    manifest.catalog.clear();
+    for (auto& track : manifest.tracks) {
+        track.file_lead_bytes = 0;
+        track.file_lead_file.clear();
+        track.flags.clear();
+        track.isrc.clear();
+        track.extra_indexes.clear();
+    }
+    psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "rebuilt"));
+    CHECK(rebuilt.extension() == ".cue");
+    const auto summary = psd::test::must(psd::inspect_disc(rebuilt, false));
+    CHECK(summary.volume_id == "PSDDISC");
+}
+
+TEST_CASE("a rebuild does not replace an extracted file with its cue") {
+    const auto dir = psd::test::make_temp_dir("cue_input");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    std::string previous;
+    for (auto& file : manifest.files) {
+        if (file.iso_path == "README.TXT") {
+            previous = file.host_path;
+            file.host_path = "files/SCORE.cue";
+        }
+    }
+    REQUIRE_FALSE(previous.empty());
+    for (auto& file : manifest.files) {
+        if (file.alias_of == previous) {
+            file.alias_of = "files/SCORE.cue";
+        }
+    }
+    std::filesystem::rename(out / previous, out / "files" / "SCORE.cue");
+    psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
+    const auto marker = psd::test::must(psd::read_binary_file(out / "files" / "SCORE.cue"));
+    const auto built = psd::build_disc(out / "disc.json", out / "files" / "SCORE");
+    CHECK_FALSE(built.ok());
+    CHECK(psd::test::must(psd::read_binary_file(out / "files" / "SCORE.cue")) == marker);
+}
+
+TEST_CASE("a gap cannot overwrite a file and an alias must match its file") {
+    const auto dir = psd::test::make_temp_dir("consistent_write");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    std::uint32_t exe_lba = 0;
+    for (const auto& file : manifest.files) {
+        if (file.iso_path.find("SLUS") != std::string::npos) {
+            exe_lba = file.lba;
+        }
+    }
+    REQUIRE(exe_lba != 0);
+    auto overlapped = manifest;
+    overlapped.gaps.push_back(overlapped.gaps.front());
+    overlapped.gaps.back().start_lba = exe_lba;
+    overlapped.gaps.back().count = 1;
+    overlapped.gaps.back().file.clear();
+    psd::test::must(psd::save_manifest(overlapped, out / "overlap.json"));
+    const std::vector<std::uint8_t> marker{'o', 'k'};
+    psd::test::must(psd::write_binary_file(dir / "kept.bin", marker));
+    CHECK_FALSE(psd::build_disc(out / "overlap.json", dir / "kept").ok());
+    CHECK(psd::test::must(psd::read_binary_file(dir / "kept.bin")) == marker);
+
+    auto aliased = manifest;
+    bool moved = false;
+    std::uint32_t gap_lba = 0;
+    for (auto gap = aliased.gaps.begin(); gap != aliased.gaps.end(); ++gap) {
+        if (gap->kind == "raw_blob") {
+            gap_lba = gap->start_lba;
+            aliased.gaps.erase(gap);
+            moved = true;
+            break;
+        }
+    }
+    REQUIRE(moved);
+    for (auto& file : aliased.files) {
+        if (!file.alias_of.empty() && !file.extents.empty()) {
+            file.extents.front().lba = gap_lba;
+            file.lba = gap_lba;
+        }
+    }
+    psd::test::must(psd::save_manifest(aliased, out / "alias.json"));
+    CHECK_FALSE(psd::build_disc(out / "alias.json", dir / "kept").ok());
+    CHECK(psd::test::must(psd::read_binary_file(dir / "kept.bin")) == marker);
+}
+
+TEST_CASE("a failed rebuild removes its temporary image") {
+    const auto dir = psd::test::make_temp_dir("temp_cleanup");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    const auto system = out / "system_area.bin";
+    auto bytes = psd::test::must(psd::read_binary_file(system));
+    REQUIRE_FALSE(bytes.empty());
+    bytes.pop_back();
+    psd::test::must(psd::write_binary_file(system, bytes));
+    CHECK_FALSE(psd::build_disc(out / "disc.json", dir / "retry").ok());
+    CHECK_FALSE(psd::build_disc(out / "disc.json", dir / "retry").ok());
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        CHECK(entry.path().filename().string().find("psd-tmp") == std::string::npos);
+    }
+    for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
+        auto occupied = dir / "full.bin";
+        occupied += attempt == 0U ? ".psd-tmp" : (".psd-tmp-" + std::to_string(attempt));
+        psd::test::must(psd::write_binary_file(occupied, std::vector<std::uint8_t>{'k'}));
+    }
+    const auto sentinel = dir / "full.bin.psd-tmp-last";
+    psd::test::must(psd::write_binary_file(sentinel, std::vector<std::uint8_t>{'Z'}));
+    CHECK_FALSE(psd::build_disc(out / "disc.json", dir / "full").ok());
+    CHECK(psd::test::must(psd::read_binary_file(sentinel)) == std::vector<std::uint8_t>{'Z'});
+    CHECK(psd::test::must(psd::read_binary_file(dir / "full.bin.psd-tmp")) == std::vector<std::uint8_t>{'k'});
+}
+
+TEST_CASE("a failed publish restores every output it replaced") {
+    const auto dir = psd::test::make_temp_dir("publish_rollback");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "release"));
+    const auto bin = dir / "release.bin";
+    const auto cue = dir / "release.cue";
+    const auto before_bin = psd::test::must(psd::sha256_file(bin));
+    const auto before_cue = psd::test::must(psd::read_binary_file(cue));
+    auto readme = psd::test::must(psd::read_binary_file(out / "files" / "README.TXT"));
+    readme[0] = static_cast<std::uint8_t>('Q');
+    psd::test::must(psd::write_binary_file(out / "files" / "README.TXT", readme));
+    for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
+        auto occupied = cue;
+        occupied += attempt == 0U ? std::string(".psd-newbak") : (std::string(".psd-newbak-") + std::to_string(attempt));
+        psd::test::must(psd::write_binary_file(occupied, std::vector<std::uint8_t>{'k'}));
+    }
+    const auto failed = psd::build_disc(out / "disc.json", dir / "release");
+    CHECK_FALSE(failed.ok());
+    CHECK(psd::test::must(psd::sha256_file(bin)) == before_bin);
+    CHECK(psd::test::must(psd::read_binary_file(cue)) == before_cue);
+    auto stranded = bin;
+    stranded += ".psd-newbak";
+    CHECK_FALSE(std::filesystem::exists(stranded));
+    auto sentinel = cue;
+    sentinel += ".psd-newbak";
+    CHECK(psd::test::must(psd::read_binary_file(sentinel)) == std::vector<std::uint8_t>{'k'});
+}
+
+TEST_CASE("an overlapping audio track is rejected before the image is replaced") {
+    const auto dir = psd::test::make_temp_dir("track_overlap");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    bool shifted = false;
+    for (auto& track : manifest.tracks) {
+        if (track.is_data) {
+            continue;
+        }
+        REQUIRE(disc.data_sectors > 0U);
+        track.index00 = msf(disc.data_sectors - 1U);
+        track.index01 = msf(disc.data_sectors - 1U + track.pregap_sectors);
+        shifted = true;
+    }
+    REQUIRE(shifted);
+    psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
+    const std::vector<std::uint8_t> marker{'o', 'k'};
+    psd::test::must(psd::write_binary_file(dir / "kept.bin", marker));
+    const auto built = psd::build_disc(out / "disc.json", dir / "kept");
+    CHECK_FALSE(built.ok());
+    CHECK(built.message().find("overlaps") != std::string::npos);
+    CHECK(psd::test::must(psd::read_binary_file(dir / "kept.bin")) == marker);
+}
+
