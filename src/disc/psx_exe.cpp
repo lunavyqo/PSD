@@ -149,6 +149,10 @@ Result<PsxExeInfo> parse_psx_exe_header(std::span<const std::uint8_t> exe_bytes)
     const auto marker = exe_bytes.subspan(0x4C, 0x800 - 0x4C);
     std::string marker_text(marker.size(), '\0');
     std::memcpy(marker_text.data(), marker.data(), marker.size());
+    const auto nul = marker_text.find('\0');
+    if (nul != std::string::npos) {
+        marker_text.resize(nul);
+    }
     info.region_marker = trim_trailing_spaces(marker_text);
     const auto required = 2048ULL + static_cast<std::uint64_t>(info.text_size);
     if (required > exe_bytes.size()) {

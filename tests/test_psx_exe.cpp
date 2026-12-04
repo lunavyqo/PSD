@@ -70,6 +70,13 @@ TEST_CASE("ps-x exe header and splat starter") {
     CHECK(yaml.find("[0x0, header]") != std::string::npos);
     CHECK(yaml.find("# sha256: abc") != std::string::npos);
 
+    auto junked = bytes;
+    junked[0x4C + sizeof("Sony Computer Entertainment Inc. for North America area")] = 0xFF;
+    const auto junked_exe = psd::parse_psx_exe_header(junked);
+    REQUIRE(junked_exe.ok());
+    CHECK(junked_exe.value().region_marker.find("North America") != std::string::npos);
+    CHECK(junked_exe.value().region_marker.find(static_cast<char>(0xFF)) == std::string::npos);
+
     auto broken = bytes;
     broken[0] = 'X';
     CHECK_FALSE(psd::parse_psx_exe_header(broken).ok());

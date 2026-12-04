@@ -184,7 +184,7 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
         boot["bss_size"] = manifest.boot.exe.bss_size;
         boot["sp_base"] = manifest.boot.exe.sp_base;
         boot["sp_offset"] = manifest.boot.exe.sp_offset;
-        boot["region_marker"] = manifest.boot.exe.region_marker;
+        boot["region_marker"] = json_ascii(manifest.boot.exe.region_marker);
         root["boot"] = std::move(boot);
 
         Json directories = Json::array();
