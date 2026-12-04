@@ -323,16 +323,28 @@ Result<void> DiscImage::read_backing_bytes(std::uint32_t track_number,
 }
 
 Result<LocatedSpan> DiscImage::locate_span(std::uint32_t lba, std::uint32_t byte_length) const {
-    std::uint32_t cursor = data_sectors_;
+    std::uint64_t cursor = data_sectors_;
     for (const auto& track : tracks_) {
         if (track.data_track) {
             continue;
         }
-        if (lba >= cursor && lba < cursor + track.cue.sector_count) {
+        std::uint32_t generated = 0;
+        if (!track.cue.pregap_command.empty()) {
+            PSD_TRY_ASSIGN(parsed, cue_msf_to_sectors(track.cue.pregap_command));
+            generated = parsed;
+        }
+        std::uint32_t post = 0;
+        if (!track.cue.postgap_command.empty()) {
+            PSD_TRY_ASSIGN(parsed_post, cue_msf_to_sectors(track.cue.postgap_command));
+            post = parsed_post;
+        }
+        const auto stored_start = cursor + generated;
+        const auto stored_end = stored_start + track.cue.sector_count;
+        if (lba >= stored_start && lba < stored_end) {
             if (track.cue.sector_size == 0 || (byte_length % track.cue.sector_size) != 0) {
                 return Error{"CD-DA file length is not a whole number of sectors"};
             }
-            const auto local = lba - cursor;
+            const auto local = static_cast<std::uint32_t>(lba - stored_start);
             const auto count = byte_length / track.cue.sector_size;
             if (static_cast<std::uint64_t>(local) + count > track.cue.sector_count) {
                 return Error{"CD-DA file extends past its audio track"};
@@ -344,7 +356,7 @@ Result<LocatedSpan> DiscImage::locate_span(std::uint32_t lba, std::uint32_t byte
             span.sector_count = count;
             return span;
         }
-        cursor += track.cue.sector_count;
+        cursor = stored_end + post;
     }
     return Error{"LBA " + std::to_string(lba) + " is outside the disc tracks"};
 }

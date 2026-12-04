@@ -251,7 +251,7 @@ DiscSummary summary_from(const DiscManifest& manifest, const EccScan& scan) {
         if (!file.alias_of.empty()) {
             continue;
         }
-        if (file.extraction_mode == "raw_2352") {
+        if (file.extraction_mode == "raw_2352" || file.extraction_mode == "track_span") {
             ++summary.raw_files;
         } else {
             ++summary.form1_files;
@@ -673,7 +673,9 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                     for (std::size_t index = 0; index < file.extents.size(); ++index) {
                         if (prior.extents[index].lba != file.extents[index].lba ||
                             prior.extents[index].sector_count != file.extents[index].sector_count ||
-                            prior.extents[index].data_length != file.extents[index].data_length) {
+                            prior.extents[index].data_length != file.extents[index].data_length ||
+                            prior.extents[index].file_unit_size != file.extents[index].file_unit_size ||
+                            prior.extents[index].interleave_gap != file.extents[index].interleave_gap) {
                             alias = false;
                         }
                     }

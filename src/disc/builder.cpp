@@ -328,6 +328,20 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             return Error{"missing extracted file for " + file.iso_path};
         }
         if (file.extraction_mode == "track_span") {
+            const ManifestTrack* audio = nullptr;
+            for (const auto& track : manifest.tracks) {
+                if (track.number == file.span_track) {
+                    audio = &track;
+                }
+            }
+            if (audio == nullptr || audio->sector_size == 0) {
+                return Error{file.iso_path + " does not match an audio track"};
+            }
+            const auto expected = static_cast<std::uint64_t>(file.sector_count) * audio->sector_size;
+            if (found->second != expected ||
+                static_cast<std::uint64_t>(file.span_offset) + file.sector_count > audio->sector_count) {
+                return Error{file.iso_path + " does not match its audio track"};
+            }
             continue;
         }
         if (file.extraction_mode != "raw_2352" && file.extraction_mode != "data_2048") {
@@ -337,9 +351,13 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             return Error{file.iso_path + " has no extents"};
         }
         if (file.extraction_mode == "raw_2352") {
+            std::uint64_t extent_sectors = 0;
+            for (const auto& extent : file.extents) {
+                extent_sectors += extent.sector_count;
+            }
             const auto expected = static_cast<std::uint64_t>(file.sector_count) * kRawSectorSize;
-            if (found->second != expected) {
-                return Error{"raw file " + file.iso_path + " changed size and cannot be relocated"};
+            if (extent_sectors != file.sector_count || found->second != expected) {
+                return Error{"raw file " + file.iso_path + " extents do not cover the saved sectors"};
             }
             continue;
         }
@@ -534,7 +552,8 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
     }
     PSD_TRY_ASSIGN(data_start, track_start_sectors(*data_track));
     const auto iso_start = data_start + data_track->pregap_sectors;
-    if (static_cast<std::uint64_t>(iso_start) + manifest.total_data_sectors > data_bin->sectors) {
+    if (static_cast<std::uint64_t>(iso_start) + manifest.total_data_sectors >
+        static_cast<std::uint64_t>(data_start) + data_track->sector_count) {
         return Error{"data track is smaller than the ISO image"};
     }
     const auto iso_base = static_cast<std::uint64_t>(iso_start) * data_bin->sector_size;
