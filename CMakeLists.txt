@@ -41,6 +41,19 @@ FetchContent_Declare(
     SYSTEM)
 FetchContent_MakeAvailable(nlohmann_json fmt doctest)
 
+FetchContent_Declare(
+    picosha2
+    GIT_REPOSITORY https://github.com/okdshin/PicoSHA2.git
+    GIT_TAG 161cb3fc4170fa7a3eca9e582cebd27cc4d1fe29)
+
+FetchContent_GetProperties(picosha2)
+if(NOT picosha2_POPULATED)
+    FetchContent_Populate(picosha2)
+endif()
+
+add_library(picosha2 INTERFACE)
+add_library(picosha2::picosha2 ALIAS picosha2)
+target_include_directories(picosha2 SYSTEM INTERFACE "${picosha2_SOURCE_DIR}")
 
 add_library(psd_warnings INTERFACE)
 if(MSVC)
@@ -59,14 +72,21 @@ else()
         -Werror)
 endif()
 
+add_library(psd_core STATIC
+    src/core/sha256.cpp)
+target_include_directories(psd_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(psd_core
+    PUBLIC fmt::fmt
+    PRIVATE nlohmann_json::nlohmann_json picosha2::picosha2 psd_warnings)
 
 add_executable(psd_tests
     tests/test_main.cpp
     tests/test_libraries.cpp
     tests/test_result.cpp
-    tests/test_binary_io.cpp)
-target_include_directories(psd_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-target_link_libraries(psd_tests PRIVATE doctest::doctest fmt::fmt nlohmann_json::nlohmann_json psd_warnings)
+    tests/test_binary_io.cpp
+    tests/test_sha256.cpp)
+target_include_directories(psd_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+target_link_libraries(psd_tests PRIVATE psd_core doctest::doctest nlohmann_json::nlohmann_json psd_warnings)
 
 include("${doctest_SOURCE_DIR}/scripts/cmake/doctest.cmake")
 doctest_discover_tests(psd_tests)
