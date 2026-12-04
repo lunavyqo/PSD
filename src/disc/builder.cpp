@@ -392,7 +392,25 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         dirty[dirty_sector] = 1;
     }
 
-    const bool standalone_iso = manifest.source_format == "iso_2048";
+    std::vector<int> seen_groups;
+    for (const auto& track : manifest.tracks) {
+        if (std::find(seen_groups.begin(), seen_groups.end(), track.file_group) != seen_groups.end()) {
+            continue;
+        }
+        seen_groups.push_back(track.file_group);
+        PSD_TRY_ASSIGN(lead_start, track_start_sectors(track));
+        if (lead_start > 0 && track.file_lead_bytes == 0) {
+            return Error{"track " + std::to_string(track.number) +
+                         " is missing the bytes before its first index; extract the disc again"};
+        }
+    }
+    bool extra_audio = false;
+    for (const auto& track : manifest.tracks) {
+        if (!track.is_data) {
+            extra_audio = true;
+        }
+    }
+    const bool standalone_iso = manifest.source_format == "iso_2048" && !extra_audio;
     std::filesystem::path prefix = output;
     std::filesystem::path cue_path;
     if (standalone_iso) {

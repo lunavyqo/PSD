@@ -171,6 +171,39 @@ TEST_CASE("a cooked cue keeps its audio track") {
     CHECK(report.differing_bytes == 0);
     const auto rebuilt_audio = psd::test::must(psd::read_binary_file(dir / "rebuilt_track02.bin"));
     CHECK(rebuilt_audio.back() == disc.audio_body_byte);
+
+    auto legacy = psd::test::must(psd::load_manifest(out / "disc.json"));
+    legacy.source_format = "iso_2048";
+    psd::test::must(psd::save_manifest(legacy, out / "disc.json"));
+    const auto recovered = psd::test::must(psd::build_disc(out / "disc.json", dir / "legacy"));
+    CHECK(recovered.extension() == ".cue");
+    const auto recovered_audio = psd::test::must(psd::read_binary_file(dir / "legacy_track02.bin"));
+    CHECK(recovered_audio.back() == disc.audio_body_byte);
+}
+
+TEST_CASE("a legacy extract without its file prefix is rejected") {
+    const auto dir = psd::test::make_temp_dir("legacy_lead");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto original = psd::test::must(psd::read_binary_file(disc.bin_path));
+    std::vector<std::uint8_t> prefixed(psd::kRawSectorSize, static_cast<std::uint8_t>('O'));
+    prefixed.insert(prefixed.end(), original.begin(), original.end());
+    psd::test::must(psd::write_binary_file(dir / "prefix.bin", prefixed));
+    const std::string cue_text = "FILE \"prefix.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 " + msf(1) +
+                                 "\n  TRACK 02 AUDIO\n    INDEX 00 " + msf(disc.data_sectors + 1) + "\n    INDEX 01 " +
+                                 msf(disc.data_sectors + 1 + disc.audio_pregap_sectors) + "\n";
+    psd::test::must(psd::write_binary_file(dir / "prefix.cue", std::vector<std::uint8_t>(cue_text.begin(), cue_text.end())));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(dir / "prefix.cue", out, {}));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    REQUIRE_FALSE(manifest.tracks.empty());
+    manifest.tracks.front().file_lead_bytes = 0;
+    manifest.tracks.front().file_lead_file.clear();
+    psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
+    const auto kept = dir / "kept.bin";
+    psd::test::must(psd::write_binary_file(kept, std::vector<std::uint8_t>{'o', 'k'}));
+    const auto failed = psd::build_disc(out / "disc.json", dir / "kept");
+    CHECK_FALSE(failed.ok());
+    CHECK(psd::test::must(psd::read_binary_file(kept)).size() == 2);
 }
 
 TEST_CASE("moving a playback index is not a match") {
