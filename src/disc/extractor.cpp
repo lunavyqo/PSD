@@ -659,14 +659,25 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                         hasher.update(sector);
                     }
                 } else if (extent.sector_count > 0) {
-                    PSD_TRY_ASSIGN(bytes, disc.read_user_bytes(extent.lba, extent.sector_count * 2048U));
-                    if (bytes.size() < extent.data_length) {
+                    std::uint32_t logical_left = extent.data_length;
+                    std::vector<std::uint8_t> tail;
+                    for (std::uint32_t sector_index = 0; sector_index < extent.sector_count; ++sector_index) {
+                        std::array<std::uint8_t, kUserDataForm1Size> user{};
+                        PSD_TRY(disc.read_user_data_2048(extent.lba + sector_index, user));
+                        const auto logical_here = std::min<std::uint32_t>(logical_left, static_cast<std::uint32_t>(user.size()));
+                        if (logical_here > 0) {
+                            const auto logical = std::span<const std::uint8_t>(user.data(), logical_here);
+                            PSD_TRY(write_out(stream, logical));
+                            hasher.update(logical);
+                            logical_left -= logical_here;
+                        }
+                        if (logical_here < user.size()) {
+                            tail.insert(tail.end(), user.begin() + static_cast<std::ptrdiff_t>(logical_here), user.end());
+                        }
+                    }
+                    if (logical_left != 0) {
                         return Error{"file " + file.iso_path + " is shorter than its directory length"};
                     }
-                    const auto logical = std::span<const std::uint8_t>(bytes.data(), extent.data_length);
-                    const auto tail = std::span<const std::uint8_t>(bytes.data() + extent.data_length, bytes.size() - extent.data_length);
-                    PSD_TRY(write_out(stream, logical));
-                    hasher.update(logical);
                     const auto nonzero = std::any_of(tail.begin(), tail.end(), [](std::uint8_t byte) { return byte != 0; });
                     if (nonzero) {
                         extent.tail_hex = to_hex(tail);
