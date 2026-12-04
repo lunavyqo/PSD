@@ -16,6 +16,8 @@ endif()
 
 set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
 set(JSON_Install OFF CACHE BOOL "" FORCE)
+set(CLI11_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(CLI11_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(FMT_TEST OFF CACHE BOOL "" FORCE)
 set(FMT_DOC OFF CACHE BOOL "" FORCE)
 set(FMT_INSTALL OFF CACHE BOOL "" FORCE)
@@ -25,6 +27,12 @@ FetchContent_Declare(
     nlohmann_json
     GIT_REPOSITORY https://github.com/nlohmann/json.git
     GIT_TAG v3.12.0
+    GIT_SHALLOW TRUE
+    SYSTEM)
+FetchContent_Declare(
+    cli11
+    GIT_REPOSITORY https://github.com/CLIUtils/CLI11.git
+    GIT_TAG v2.7.2
     GIT_SHALLOW TRUE
     SYSTEM)
 FetchContent_Declare(
@@ -39,12 +47,12 @@ FetchContent_Declare(
     GIT_TAG v2.5.3
     GIT_SHALLOW TRUE
     SYSTEM)
-FetchContent_MakeAvailable(nlohmann_json fmt doctest)
-
 FetchContent_Declare(
     picosha2
     GIT_REPOSITORY https://github.com/okdshin/PicoSHA2.git
     GIT_TAG 161cb3fc4170fa7a3eca9e582cebd27cc4d1fe29)
+
+FetchContent_MakeAvailable(nlohmann_json cli11 fmt doctest)
 
 FetchContent_GetProperties(picosha2)
 if(NOT picosha2_POPULATED)
@@ -89,6 +97,9 @@ target_link_libraries(psd_core
     PUBLIC fmt::fmt
     PRIVATE nlohmann_json::nlohmann_json picosha2::picosha2 psd_warnings)
 
+add_executable(psd src/cli/main.cpp)
+target_link_libraries(psd PRIVATE psd_core CLI11::CLI11 fmt::fmt psd_warnings)
+
 add_executable(psd_tests
     tests/test_main.cpp
     tests/test_libraries.cpp
@@ -99,14 +110,15 @@ add_executable(psd_tests
     tests/test_cdrom_sector.cpp
     tests/test_cue_sheet.cpp
     tests/test_synthetic_disc.cpp
-    tests/synthetic_disc.cpp
     tests/test_disc_image.cpp
     tests/test_iso9660.cpp
     tests/test_psx_exe.cpp
     tests/test_manifest.cpp
     tests/test_extractor.cpp
     tests/test_verifier.cpp
-    tests/test_roundtrip.cpp)
+    tests/test_roundtrip.cpp
+    tests/test_cli.cpp
+    tests/synthetic_disc.cpp)
 target_include_directories(psd_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 target_link_libraries(psd_tests PRIVATE psd_core doctest::doctest nlohmann_json::nlohmann_json psd_warnings)
 
