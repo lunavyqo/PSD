@@ -211,3 +211,17 @@ TEST_CASE("psd cli extracts, inspects, rebuilds, and verifies") {
     const auto usage = run_psd({L"disc"});
     CHECK(usage.code == 2);
 }
+
+#if defined(_WIN32)
+TEST_CASE("a unicode disc path is not narrowed before it is opened") {
+    const auto dir = psd::test::make_temp_dir("unicode");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto named = dir / L"映像.iso";
+    std::filesystem::copy_file(disc.iso_path, named);
+    const auto inspected = run_psd({L"disc", L"inspect", named.wstring()});
+    if (inspected.code != 0) {
+        throw std::runtime_error(inspected.output);
+    }
+    CHECK(inspected.output.find("PSDDISC") != std::string::npos);
+}
+#endif

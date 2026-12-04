@@ -16,6 +16,12 @@ struct CueFile {
     std::uint64_t size_bytes = 0;
 };
 
+struct CueIndex {
+    int number = 0;
+    std::string msf;
+    std::uint32_t sectors = 0;
+};
+
 struct CueTrack {
     int number = 0;
     std::string type;
@@ -30,6 +36,8 @@ struct CueTrack {
     std::uint32_t pregap_sectors = 0;
     std::string pregap_command;
     std::string postgap_command;
+    std::string flags;
+    std::vector<CueIndex> extra_indexes;
     std::uint64_t byte_offset = 0;
     std::uint64_t byte_length = 0;
 };

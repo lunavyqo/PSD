@@ -64,11 +64,11 @@ Result<bool> file_has_iso_marker(const std::filesystem::path& path, std::uint64_
     return marker[1] == 'C' && marker[2] == 'D' && marker[3] == '0' && marker[4] == '0' && marker[5] == '1';
 }
 
-DiscTrack make_single_track(std::uint32_t sector_size, std::uint64_t file_size, bool raw) {
+DiscTrack make_single_track(std::uint32_t sector_size, std::uint64_t file_size, std::string type) {
     DiscTrack track;
     track.data_track = true;
     track.cue.number = 1;
-    track.cue.type = raw ? "MODE2/2352" : "MODE1/2048";
+    track.cue.type = std::move(type);
     track.cue.file_index = 0;
     track.cue.index01_msf = "00:00:00";
     track.cue.sector_size = sector_size;
@@ -83,6 +83,8 @@ std::string DiscImage::source_format() const {
     switch (kind_) {
         case DiscKind::CueBin2352:
             return "cue_bin_2352";
+        case DiscKind::Cue2048:
+            return "cue_2048";
         case DiscKind::Bin2352:
             return "bin_2352";
         case DiscKind::Iso2048:
@@ -139,7 +141,7 @@ Result<DiscImage> DiscImage::open(const std::filesystem::path& path) {
                 image.data_sectors_ = cue.sector_count - cue.pregap_sectors;
                 image.raw_2352_ = cue.sector_size == kRawSectorSize;
                 if (!image.raw_2352_) {
-                    image.kind_ = DiscKind::Iso2048;
+                    image.kind_ = DiscKind::Cue2048;
                 }
             }
             image.tracks_.push_back(std::move(track));
@@ -158,11 +160,15 @@ Result<DiscImage> DiscImage::open(const std::filesystem::path& path) {
     PSD_TRY_ASSIGN(sync, file_has_sync(path));
     const bool size_is_raw = size > 0 && (size % kRawSectorSize) == 0ULL;
     if (sync && size_is_raw && extension != ".iso") {
+        std::ifstream header(path, std::ios::binary);
+        std::array<std::uint8_t, 16> mode_bytes{};
+        const auto mode_ok = header && read_exact(header, 0, mode_bytes);
+        const auto mode = mode_ok && mode_bytes[15] == 1 ? "MODE1/2352" : "MODE2/2352";
         image.kind_ = DiscKind::Bin2352;
         image.raw_2352_ = true;
         image.data_sectors_ = static_cast<std::uint32_t>(size / kRawSectorSize);
         image.data_track_index_ = 0;
-        image.tracks_.push_back(make_single_track(static_cast<std::uint32_t>(kRawSectorSize), size, true));
+        image.tracks_.push_back(make_single_track(static_cast<std::uint32_t>(kRawSectorSize), size, mode));
     } else {
         PSD_TRY_ASSIGN(iso, file_has_iso_marker(path, size));
         if (!iso) {
@@ -172,7 +178,7 @@ Result<DiscImage> DiscImage::open(const std::filesystem::path& path) {
         image.raw_2352_ = false;
         image.data_sectors_ = static_cast<std::uint32_t>(size / 2048ULL);
         image.data_track_index_ = 0;
-        image.tracks_.push_back(make_single_track(2048, size, false));
+        image.tracks_.push_back(make_single_track(2048, size, "MODE1/2048"));
     }
     OpenFile opened;
     opened.path = path;
@@ -292,6 +298,55 @@ Result<std::string> DiscImage::hash_track(std::uint32_t track_number) const {
     return sha256_file_range(files_[static_cast<std::size_t>(track->cue.file_index)].path,
                              track->cue.byte_offset,
                              track->cue.byte_length);
+}
+
+Result<void> DiscImage::read_backing_bytes(std::uint32_t track_number,
+                                            std::uint64_t file_offset,
+                                            std::span<std::uint8_t> out) const {
+    const auto* track = find_track(track_number);
+    if (track == nullptr) {
+        return Error{"disc has no track " + std::to_string(track_number)};
+    }
+    if (track->cue.file_index < 0 || static_cast<std::size_t>(track->cue.file_index) >= files_.size()) {
+        return Error{"track is missing its backing file"};
+    }
+    const auto& file = files_[static_cast<std::size_t>(track->cue.file_index)];
+    std::error_code error;
+    const auto size = std::filesystem::file_size(file.path, error);
+    if (error) {
+        return Error{"failed to size " + file.path.string()};
+    }
+    if (file_offset + out.size() > static_cast<std::uint64_t>(size)) {
+        return Error{"read extends past " + file.path.string()};
+    }
+    return read_file_bytes(track->cue.file_index, file_offset, out);
+}
+
+Result<LocatedSpan> DiscImage::locate_span(std::uint32_t lba, std::uint32_t byte_length) const {
+    std::uint32_t cursor = data_sectors_;
+    for (const auto& track : tracks_) {
+        if (track.data_track) {
+            continue;
+        }
+        if (lba >= cursor && lba < cursor + track.cue.sector_count) {
+            if (track.cue.sector_size == 0 || (byte_length % track.cue.sector_size) != 0) {
+                return Error{"CD-DA file length is not a whole number of sectors"};
+            }
+            const auto local = lba - cursor;
+            const auto count = byte_length / track.cue.sector_size;
+            if (static_cast<std::uint64_t>(local) + count > track.cue.sector_count) {
+                return Error{"CD-DA file extends past its audio track"};
+            }
+            LocatedSpan span;
+            span.track_number = static_cast<std::uint32_t>(track.cue.number);
+            span.sector_offset = local;
+            span.sector_size = track.cue.sector_size;
+            span.sector_count = count;
+            return span;
+        }
+        cursor += track.cue.sector_count;
+    }
+    return Error{"LBA " + std::to_string(lba) + " is outside the disc tracks"};
 }
 
 Result<std::string> DiscImage::hash_data_track() const {

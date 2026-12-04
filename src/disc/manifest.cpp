@@ -84,6 +84,27 @@ std::string json_string(const Json& json, const char* key) {
     return json.at(key).get<std::string>();
 }
 
+std::uint64_t json_u64(const Json& json, const char* key) {
+    if (!json.contains(key) || json.at(key).is_null()) {
+        return 0;
+    }
+    return json.at(key).get<std::uint64_t>();
+}
+
+std::uint32_t json_u32(const Json& json, const char* key) {
+    if (!json.contains(key) || json.at(key).is_null()) {
+        return 0;
+    }
+    return json.at(key).get<std::uint32_t>();
+}
+
+std::uint8_t json_u8(const Json& json, const char* key) {
+    if (!json.contains(key) || json.at(key).is_null()) {
+        return 0;
+    }
+    return json.at(key).get<std::uint8_t>();
+}
+
 std::optional<std::uint32_t> optional_u32(const Json& json, const char* key) {
     if (!json.contains(key) || json.at(key).is_null()) {
         return std::nullopt;
@@ -133,6 +154,17 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
             json["pregap_file"] = track.pregap_file;
             json["pregap_command"] = track.pregap_command;
             json["postgap_command"] = track.postgap_command;
+            json["flags"] = track.flags;
+            Json indexes = Json::array();
+            for (const auto& extra : track.extra_indexes) {
+                Json item = Json::object();
+                item["number"] = extra.number;
+                item["msf"] = extra.msf;
+                indexes.push_back(std::move(item));
+            }
+            json["extra_indexes"] = std::move(indexes);
+            json["file_lead_bytes"] = track.file_lead_bytes;
+            json["file_lead_file"] = track.file_lead_file;
             json["sha256"] = track.sha256;
             json["is_data"] = track.is_data;
             tracks.push_back(std::move(json));
@@ -272,6 +304,8 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
             json["directory_index"] = file.directory_index;
             json["record_offset"] = file.record_offset;
             json["sector_mode"] = file.sector_mode;
+            json["span_track"] = file.span_track;
+            json["span_offset"] = file.span_offset;
             Json extents = Json::array();
             for (const auto& extent : file.extents) {
                 Json item = Json::object();
@@ -280,6 +314,8 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
                 item["data_length"] = extent.data_length;
                 item["directory_index"] = extent.directory_index;
                 item["record_offset"] = extent.record_offset;
+                item["file_unit_size"] = extent.file_unit_size;
+                item["interleave_gap"] = extent.interleave_gap;
                 item["tail_hex"] = extent.tail_hex;
                 extents.push_back(std::move(item));
             }
@@ -301,6 +337,7 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
         }
         root["gaps"] = std::move(gaps);
 
+        const auto text = root.dump(2) + "\n";
         if (path.has_parent_path()) {
             std::error_code error;
             std::filesystem::create_directories(path.parent_path(), error);
@@ -308,13 +345,49 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
                 return Error{"failed to create " + path.parent_path().string()};
             }
         }
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return Error{"failed to write " + path.string()};
+        auto temp = path;
+        temp += ".psd-tmp";
+        {
+            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                return Error{"failed to write " + temp.string()};
+            }
+            out << text;
+            out.flush();
+            if (!out) {
+                std::error_code error;
+                std::filesystem::remove(temp, error);
+                return Error{"failed while writing " + temp.string()};
+            }
         }
-        out << root.dump(2) << '\n';
-        if (!out) {
-            return Error{"failed while writing " + path.string()};
+        std::error_code error;
+        const auto existed = std::filesystem::exists(path, error);
+        std::filesystem::path backup;
+        if (existed) {
+            for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
+                backup = path;
+                backup += attempt == 0U ? ".psd-newbak" : (".psd-newbak-" + std::to_string(attempt));
+                if (!std::filesystem::exists(backup, error) && !error) {
+                    break;
+                }
+            }
+            std::filesystem::rename(path, backup, error);
+            if (error) {
+                std::filesystem::remove(temp, error);
+                return Error{"failed to replace " + path.string()};
+            }
+        }
+        std::filesystem::rename(temp, path, error);
+        if (error) {
+            std::error_code restore;
+            if (existed) {
+                std::filesystem::rename(backup, path, restore);
+            }
+            std::filesystem::remove(temp, restore);
+            return Error{"failed to publish " + path.string()};
+        }
+        if (existed) {
+            std::filesystem::remove(backup, error);
         }
         return {};
     } catch (const std::exception& exception) {
@@ -331,7 +404,11 @@ Result<DiscManifest> load_manifest(const std::filesystem::path& path) {
         Json root;
         in >> root;
         DiscManifest manifest;
-        manifest.schema_version = root.at("schema_version").get<int>();
+        const auto& schema = root.at("schema_version");
+        if (!schema.is_number_integer()) {
+            return Error{"schema_version must be an integer"};
+        }
+        manifest.schema_version = schema.get<int>();
         if (manifest.schema_version != 1) {
             return Error{"unsupported disc.json schema version"};
         }
@@ -372,6 +449,17 @@ Result<DiscManifest> load_manifest(const std::filesystem::path& path) {
             track.pregap_file = json.at("pregap_file").get<std::string>();
             track.pregap_command = json_string(json, "pregap_command");
             track.postgap_command = json_string(json, "postgap_command");
+            track.flags = json_string(json, "flags");
+            if (json.contains("extra_indexes") && json.at("extra_indexes").is_array()) {
+                for (const auto& item : json.at("extra_indexes")) {
+                    ManifestIndex extra;
+                    extra.number = item.at("number").get<std::uint32_t>();
+                    extra.msf = item.at("msf").get<std::string>();
+                    track.extra_indexes.push_back(std::move(extra));
+                }
+            }
+            track.file_lead_bytes = json_u64(json, "file_lead_bytes");
+            track.file_lead_file = json_string(json, "file_lead_file");
             track.sha256 = json.at("sha256").get<std::string>();
             track.is_data = json.at("is_data").get<bool>();
             manifest.tracks.push_back(std::move(track));
@@ -460,6 +548,9 @@ Result<DiscManifest> load_manifest(const std::filesystem::path& path) {
             manifest.directories.push_back(std::move(directory));
         }
 
+        if (!root.at("files").is_array()) {
+            return Error{"files must be an array"};
+        }
         for (const auto& json : root.at("files")) {
             ManifestFile file;
             file.iso_path = json.at("iso_path").get<std::string>();
@@ -498,6 +589,8 @@ Result<DiscManifest> load_manifest(const std::filesystem::path& path) {
             file.directory_index = json.at("directory_index").get<std::uint32_t>();
             file.record_offset = json.at("record_offset").get<std::uint32_t>();
             file.sector_mode = json.at("sector_mode").get<std::uint8_t>();
+            file.span_track = json_u32(json, "span_track");
+            file.span_offset = json_u32(json, "span_offset");
             for (const auto& item : json.at("extents")) {
                 ManifestExtent extent;
                 extent.lba = item.at("lba").get<std::uint32_t>();
@@ -505,6 +598,8 @@ Result<DiscManifest> load_manifest(const std::filesystem::path& path) {
                 extent.data_length = item.at("data_length").get<std::uint32_t>();
                 extent.directory_index = item.at("directory_index").get<std::uint32_t>();
                 extent.record_offset = item.at("record_offset").get<std::uint32_t>();
+                extent.file_unit_size = json_u8(item, "file_unit_size");
+                extent.interleave_gap = json_u8(item, "interleave_gap");
                 extent.tail_hex = item.at("tail_hex").get<std::string>();
                 file.extents.push_back(std::move(extent));
             }

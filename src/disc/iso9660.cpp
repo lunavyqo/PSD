@@ -105,7 +105,11 @@ Result<void> walk_directory(const DiscImage& disc,
     volume.directories.push_back(std::move(directory));
     for (const auto& child : children) {
         const auto child_path = path.empty() ? child.normalized_name() : path + "/" + child.normalized_name();
-        PSD_TRY(walk_directory(disc, volume, child.extent_lba, child.data_length, child_path, depth + 1, seen));
+        const auto child_lba = child.extent_lba + child.ext_attr_length;
+        if (child_lba < child.extent_lba) {
+            return Error{"directory extended attribute length overflows"};
+        }
+        PSD_TRY(walk_directory(disc, volume, child_lba, child.data_length, child_path, depth + 1, seen));
     }
     return {};
 }
@@ -226,7 +230,11 @@ Result<IsoVolume> parse_iso9660(const DiscImage& disc) {
             }
             volume.volume_descriptors.push_back(std::move(sector));
             std::set<std::uint32_t> seen;
-            PSD_TRY(walk_directory(disc, volume, root.extent_lba, root.data_length, "", 0, seen));
+            const auto root_lba = root.extent_lba + root.ext_attr_length;
+            if (root_lba < root.extent_lba) {
+                return Error{"root directory extended attribute length overflows"};
+            }
+            PSD_TRY(walk_directory(disc, volume, root_lba, root.data_length, "", 0, seen));
             continue;
         }
         if (type == 255) {

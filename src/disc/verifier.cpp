@@ -105,12 +105,109 @@ Result<VerifyReport> verify_discs(const std::filesystem::path& original,
     Sha256Stream left_hash;
     Sha256Stream right_hash;
 
+    auto prefix_length = [](const DiscImage& image, const DiscTrack& track) -> std::uint64_t {
+        for (const auto& other : image.tracks()) {
+            if (other.cue.file_index == track.cue.file_index && other.cue.byte_offset < track.cue.byte_offset) {
+                return 0;
+            }
+        }
+        return track.cue.byte_offset;
+    };
+    auto hash_range = [](const DiscImage& image, std::uint32_t number, std::uint64_t offset, std::uint64_t size,
+                         Sha256Stream& hasher) -> Result<void> {
+        std::vector<std::uint8_t> chunk(64U * 1024U);
+        std::uint64_t done = 0;
+        while (done < size) {
+            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(chunk.size(), size - done));
+            PSD_TRY(image.read_backing_bytes(number, offset + done, std::span<std::uint8_t>(chunk.data(), count)));
+            hasher.update(std::span<const std::uint8_t>(chunk.data(), count));
+            done += count;
+        }
+        return {};
+    };
+    auto layouts_differ = [](const CueTrack& left, const CueTrack& right) {
+        if (left.type != right.type || left.has_index00 != right.has_index00 || left.index00_msf != right.index00_msf ||
+            left.index01_msf != right.index01_msf || left.pregap_command != right.pregap_command ||
+            left.postgap_command != right.postgap_command || left.flags != right.flags ||
+            left.pregap_sectors != right.pregap_sectors || left.extra_indexes.size() != right.extra_indexes.size()) {
+            return true;
+        }
+        for (std::size_t index = 0; index < left.extra_indexes.size(); ++index) {
+            if (left.extra_indexes[index].number != right.extra_indexes[index].number ||
+                left.extra_indexes[index].msf != right.extra_indexes[index].msf) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     for (const auto number : numbers) {
         const auto* left = find_track(left_image, number);
         const auto* right = find_track(right_image, number);
         if (left == nullptr || right == nullptr) {
             report.match = false;
+            const auto* present = left != nullptr ? left : right;
+            auto& hasher = left != nullptr ? left_hash : right_hash;
+            const auto& image = left != nullptr ? left_image : right_image;
+            const auto lead = prefix_length(image, *present);
+            if (lead > 0) {
+                PSD_TRY(hash_range(image, number, 0, lead, hasher));
+                report.differing_bytes += lead;
+                report.differing_sectors += static_cast<std::size_t>((lead + present->cue.sector_size - 1) / present->cue.sector_size);
+            }
+            if (present->cue.byte_length > 0 && present->cue.sector_size > 0) {
+                PSD_TRY(hash_range(image, number, present->cue.byte_offset, present->cue.byte_length, hasher));
+                report.differing_sectors += static_cast<std::size_t>(present->cue.byte_length / present->cue.sector_size);
+                report.differing_bytes += present->cue.byte_length;
+            }
             continue;
+        }
+        if (layouts_differ(left->cue, right->cue)) {
+            report.match = false;
+            ++report.differing_sectors;
+            if (report.diffs.size() < limit) {
+                SectorDiff diff;
+                diff.track = number;
+                diff.region = "cue";
+                report.diffs.push_back(diff);
+            }
+        }
+        const auto left_lead = prefix_length(left_image, *left);
+        const auto right_lead = prefix_length(right_image, *right);
+        if (left_lead > 0) {
+            PSD_TRY(hash_range(left_image, number, 0, left_lead, left_hash));
+        }
+        if (right_lead > 0) {
+            PSD_TRY(hash_range(right_image, number, 0, right_lead, right_hash));
+        }
+        bool lead_differs = left_lead != right_lead;
+        const auto shared_lead = std::min(left_lead, right_lead);
+        std::vector<std::uint8_t> left_lead_bytes(64U * 1024U);
+        std::vector<std::uint8_t> right_lead_bytes(64U * 1024U);
+        std::uint64_t done = 0;
+        while (done < shared_lead) {
+            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(left_lead_bytes.size(), shared_lead - done));
+            PSD_TRY(left_image.read_backing_bytes(number, done, std::span<std::uint8_t>(left_lead_bytes.data(), count)));
+            PSD_TRY(right_image.read_backing_bytes(number, done, std::span<std::uint8_t>(right_lead_bytes.data(), count)));
+            if (std::memcmp(left_lead_bytes.data(), right_lead_bytes.data(), count) != 0) {
+                lead_differs = true;
+                for (std::size_t byte = 0; byte < count; ++byte) {
+                    if (left_lead_bytes[byte] != right_lead_bytes[byte]) {
+                        ++report.differing_bytes;
+                    }
+                }
+            }
+            done += count;
+        }
+        if (left_lead != right_lead) {
+            report.differing_bytes += std::max(left_lead, right_lead) - shared_lead;
+        }
+        if (lead_differs) {
+            report.match = false;
+            const auto sector_size = std::max(left->cue.sector_size, right->cue.sector_size);
+            if (sector_size > 0) {
+                report.differing_sectors += static_cast<std::size_t>((std::max(left_lead, right_lead) + sector_size - 1) / sector_size);
+            }
         }
         if (left->cue.sector_size == 0 || right->cue.sector_size == 0 ||
             (left->cue.byte_length % left->cue.sector_size) != 0 ||

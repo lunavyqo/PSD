@@ -3,6 +3,13 @@
 #include <cstring>
 #include <fstream>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace psd {
 namespace {
 
@@ -119,7 +126,12 @@ Result<void> write_binary_file(const std::filesystem::path& path, std::span<cons
     if (!out) {
         return Error{"failed to create " + path.string()};
     }
-    return write_bytes_to(out, data);
+    PSD_TRY(write_bytes_to(out, data));
+    out.flush();
+    if (!out) {
+        return Error{"failed while writing output"};
+    }
+    return {};
 }
 
 Result<void> append_binary_file(const std::filesystem::path& path, std::span<const std::uint8_t> data) {
@@ -134,7 +146,29 @@ Result<void> append_binary_file(const std::filesystem::path& path, std::span<con
     if (!out) {
         return Error{"failed to append " + path.string()};
     }
-    return write_bytes_to(out, data);
+    PSD_TRY(write_bytes_to(out, data));
+    out.flush();
+    if (!out) {
+        return Error{"failed while writing output"};
+    }
+    return {};
+}
+
+std::filesystem::path path_from_utf8(std::string_view text) {
+#ifdef _WIN32
+    if (text.empty()) {
+        return {};
+    }
+    const auto needed = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (needed <= 0) {
+        return std::filesystem::path(std::string(text));
+    }
+    std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), needed);
+    return std::filesystem::path(wide);
+#else
+    return std::filesystem::path(std::string(text));
+#endif
 }
 
 std::string trim_copy(std::string_view text) {

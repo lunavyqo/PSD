@@ -31,6 +31,11 @@ struct SubheaderOverride {
     SubheaderSpec subheader;
 };
 
+struct ManifestIndex {
+    std::uint32_t number = 0;
+    std::string msf;
+};
+
 struct ManifestTrack {
     std::uint32_t number = 0;
     std::string type;
@@ -44,9 +49,24 @@ struct ManifestTrack {
     std::string pregap_file;
     std::string pregap_command;
     std::string postgap_command;
+    std::string flags;
+    std::vector<ManifestIndex> extra_indexes;
+    std::uint64_t file_lead_bytes = 0;
+    std::string file_lead_file;
     std::string sha256;
     bool is_data = false;
 };
+
+[[nodiscard]] inline std::uint32_t interleaved_lba(std::uint32_t start,
+                                                   std::uint32_t index,
+                                                   std::uint8_t file_unit,
+                                                   std::uint8_t gap) noexcept {
+    if (file_unit == 0) {
+        return start + index;
+    }
+    const auto unit = static_cast<std::uint32_t>(file_unit);
+    return start + ((index / unit) * (unit + gap)) + (index % unit);
+}
 
 struct ManifestPvd {
     std::string system_id;
@@ -125,6 +145,8 @@ struct ManifestExtent {
     std::uint32_t data_length = 0;
     std::uint32_t directory_index = 0;
     std::uint32_t record_offset = 0;
+    std::uint8_t file_unit_size = 0;
+    std::uint8_t interleave_gap = 0;
     std::string tail_hex;
 };
 
@@ -158,6 +180,8 @@ struct ManifestFile {
     std::uint32_t directory_index = 0;
     std::uint32_t record_offset = 0;
     std::uint8_t sector_mode = 2;
+    std::uint32_t span_track = 0;
+    std::uint32_t span_offset = 0;
     std::vector<ManifestExtent> extents;
 };
 

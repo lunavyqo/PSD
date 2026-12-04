@@ -29,7 +29,7 @@ TEST_CASE("cue parser accepts comments and rejects missing or mixed files") {
     psd::test::must(psd::write_binary_file(tiny, std::vector<std::uint8_t>(psd::kRawSectorSize, 0)));
     const auto ignored = dir / "ignored.cue";
     const std::string preamble =
-        "REM COMMENT\nFILE \"tiny.bin\" BINARY\n  TRACK 01 MODE2/2352\n    PREGAP 00:02:00\n    FLAGS DCP\n    INDEX 01 00:00:00\n    POSTGAP 00:00:02\n";
+        "REM COMMENT\nFILE \"tiny.bin\" BINARY\n  TRACK 01 MODE2/2352\n    PREGAP 00:02:00\n    FLAGS DCP\n    INDEX 01 00:00:00\n    INDEX 02 00:00:12\n    POSTGAP 00:00:02\n";
     psd::test::must(psd::write_binary_file(ignored, std::vector<std::uint8_t>(preamble.begin(), preamble.end())));
     const auto parsed = psd::test::must(psd::load_cue_sheet(ignored));
     CHECK(parsed.tracks[0].pregap_sectors == 0);
@@ -39,8 +39,12 @@ TEST_CASE("cue parser accepts comments and rejects missing or mixed files") {
     psd::test::must(psd::write_cue_sheet(parsed, rewritten));
     const auto rewritten_bytes = psd::test::must(psd::read_binary_file(rewritten));
     const std::string rewritten_text(rewritten_bytes.begin(), rewritten_bytes.end());
+    CHECK(rewritten_text.find("FLAGS DCP") != std::string::npos);
+    CHECK(rewritten_text.find("INDEX 02 00:00:12") != std::string::npos);
+    CHECK(parsed.tracks[0].extra_indexes.size() == 1);
     CHECK(rewritten_text.find("PREGAP 00:02:00") != std::string::npos);
     CHECK(rewritten_text.find("POSTGAP 00:00:02") != std::string::npos);
+    CHECK(parsed.tracks[0].flags == "DCP");
 
     const auto mixed = dir / "mixed.cue";
     const std::string mixed_text =
@@ -74,4 +78,10 @@ TEST_CASE("cue parser accepts comments and rejects missing or mixed files") {
     const std::string msf_text = "FILE \"tiny.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 100:00:00\n";
     psd::test::must(psd::write_binary_file(bad_msf, std::vector<std::uint8_t>(msf_text.begin(), msf_text.end())));
     CHECK_FALSE(psd::load_cue_sheet(bad_msf).ok());
+
+    const auto duplicate = dir / "duplicate.cue";
+    const std::string duplicate_text =
+        "FILE \"tiny.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n";
+    psd::test::must(psd::write_binary_file(duplicate, std::vector<std::uint8_t>(duplicate_text.begin(), duplicate_text.end())));
+    CHECK_FALSE(psd::load_cue_sheet(duplicate).ok());
 }

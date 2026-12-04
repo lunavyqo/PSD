@@ -212,6 +212,12 @@ TEST_CASE("overlapping files stay extractable on raw and cooked discs") {
     CHECK(extraction_mode(iso_manifest, "OVERLAP") == "data_2048");
     const auto overlap = psd::test::must(psd::read_binary_file(iso_out / "files" / "OVERLAP"));
     CHECK(overlap.size() == 4);
+    auto readme = psd::test::must(psd::read_binary_file(iso_out / "files" / "README.TXT"));
+    readme[0] = static_cast<std::uint8_t>('M');
+    psd::test::must(psd::write_binary_file(iso_out / "files" / "README.TXT", readme));
+    const auto conflict = psd::build_disc(iso_out / "disc.json", dir / "iso-rebuilt");
+    CHECK_FALSE(conflict.ok());
+    CHECK(conflict.message().find("disagree") != std::string::npos);
 }
 
 TEST_CASE("a video submode keeps the sector verbatim") {

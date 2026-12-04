@@ -1,5 +1,6 @@
 #include "psd/builder.hpp"
 #include "psd/extractor.hpp"
+#include "psd/util.hpp"
 #include "psd/verifier.hpp"
 
 #include <CLI/CLI.hpp>
@@ -8,6 +9,15 @@
 #include <exception>
 #include <string>
 #include <string_view>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <shellapi.h>
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -20,7 +30,7 @@ std::string json_escape(std::string_view text) {
             out.push_back(static_cast<char>(value));
         } else if (value == '\n') {
             out += "\\n";
-        } else if (value >= 0x20 && value <= 0x7E) {
+        } else if (value >= 0x20 && value != 0x7F) {
             out.push_back(static_cast<char>(value));
         }
     }
@@ -65,6 +75,30 @@ void print_summary_json(const psd::DiscSummary& summary) {
 }
 
 }  // namespace
+
+#ifdef _WIN32
+std::vector<std::string> utf8_command_line() {
+    int count = 0;
+    wchar_t** wide = CommandLineToArgvW(GetCommandLineW(), &count);
+    std::vector<std::string> args;
+    if (wide == nullptr) {
+        return args;
+    }
+    for (int index = 0; index < count; ++index) {
+        const auto needed = WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, nullptr, 0, nullptr, nullptr);
+        if (needed <= 1) {
+            args.emplace_back();
+            continue;
+        }
+        std::string text(static_cast<std::size_t>(needed), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, text.data(), needed, nullptr, nullptr);
+        text.resize(static_cast<std::size_t>(needed - 1));
+        args.push_back(std::move(text));
+    }
+    LocalFree(wide);
+    return args;
+}
+#endif
 
 int main(int argc, char** argv) {
     CLI::App app{"psd: PlayStation 1 disc extraction and rebuild"};
@@ -116,7 +150,19 @@ int main(int argc, char** argv) {
     verify->add_option("--max-diffs", max_diffs, "Maximum differing sectors to describe")->default_val(10);
 
     try {
+#ifdef _WIN32
+        (void)argc;
+        (void)argv;
+        auto args = utf8_command_line();
+        std::vector<char*> pointers;
+        pointers.reserve(args.size());
+        for (auto& arg : args) {
+            pointers.push_back(arg.data());
+        }
+        app.parse(static_cast<int>(pointers.size()), pointers.data());
+#else
         app.parse(argc, argv);
+#endif
     } catch (const CLI::ParseError& error) {
         const auto code = app.exit(error);
         return code == 0 ? 0 : 2;
@@ -128,7 +174,7 @@ int main(int argc, char** argv) {
             options.verify_ecc = verify_ecc;
             options.strict = strict;
             options.emit_splat = emit_splat;
-            const auto summary = psd::extract_disc(input, output, options);
+            const auto summary = psd::extract_disc(psd::path_from_utf8(input), psd::path_from_utf8(output), options);
             if (!summary) {
                 fmt::print(stderr, "{}\n", summary.message());
                 return 1;
@@ -139,7 +185,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (inspect->parsed()) {
-            const auto summary = psd::inspect_disc(input, verify_ecc);
+            const auto summary = psd::inspect_disc(psd::path_from_utf8(input), verify_ecc);
             if (!summary) {
                 fmt::print(stderr, "{}\n", summary.message());
                 return 1;
@@ -152,7 +198,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (build->parsed()) {
-            const auto built = psd::build_disc(manifest, output);
+            const auto built = psd::build_disc(psd::path_from_utf8(manifest), psd::path_from_utf8(output));
             if (!built) {
                 fmt::print(stderr, "{}\n", built.message());
                 return 1;
@@ -161,7 +207,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (verify->parsed()) {
-            const auto report = psd::verify_discs(original, rebuilt, max_diffs);
+            const auto report = psd::verify_discs(psd::path_from_utf8(original), psd::path_from_utf8(rebuilt), max_diffs);
             if (!report) {
                 fmt::print(stderr, "{}\n", report.message());
                 return 1;

@@ -317,6 +317,15 @@ std::array<std::uint8_t, kRawSectorSize> encode_mode2_form2_sector(
 }
 
 bool rspc_syndromes_clear(std::span<const std::uint8_t, kRawSectorSize> sector) {
+    if (sector[15] == 2 && (sector[18] & kSubmodeForm2) == 0) {
+        std::array<std::uint8_t, kRawSectorSize> zeroed{};
+        std::memcpy(zeroed.data(), sector.data(), sector.size());
+        zeroed[12] = 0;
+        zeroed[13] = 0;
+        zeroed[14] = 0;
+        zeroed[15] = 0;
+        return syndromes_clear_on(zeroed.data());
+    }
     return syndromes_clear_on(sector.data());
 }
 

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.25)
 
 project(psd VERSION 0.1.0 LANGUAGES CXX)
 
@@ -52,7 +52,10 @@ FetchContent_Declare(
     GIT_REPOSITORY https://github.com/okdshin/PicoSHA2.git
     GIT_TAG 161cb3fc4170fa7a3eca9e582cebd27cc4d1fe29)
 
-FetchContent_MakeAvailable(nlohmann_json cli11 fmt doctest)
+FetchContent_MakeAvailable(nlohmann_json cli11 fmt)
+if(BUILD_TESTING)
+    FetchContent_MakeAvailable(doctest)
+endif()
 
 FetchContent_GetProperties(picosha2)
 if(NOT picosha2_POPULATED)
@@ -100,6 +103,7 @@ target_link_libraries(psd_core
 add_executable(psd src/cli/main.cpp)
 target_link_libraries(psd PRIVATE psd_core CLI11::CLI11 fmt::fmt psd_warnings)
 
+if(BUILD_TESTING)
 add_executable(psd_tests
     tests/test_main.cpp
     tests/test_libraries.cpp
@@ -117,10 +121,13 @@ add_executable(psd_tests
     tests/test_extractor.cpp
     tests/test_verifier.cpp
     tests/test_roundtrip.cpp
+    tests/test_review.cpp
     tests/test_cli.cpp
     tests/synthetic_disc.cpp)
 target_include_directories(psd_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 target_link_libraries(psd_tests PRIVATE psd_core doctest::doctest nlohmann_json::nlohmann_json psd_warnings)
 
+add_dependencies(psd_tests psd)
 include("${doctest_SOURCE_DIR}/scripts/cmake/doctest.cmake")
 doctest_discover_tests(psd_tests)
+endif()

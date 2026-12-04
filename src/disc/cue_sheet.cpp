@@ -2,6 +2,7 @@
 
 #include "psd/util.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <sstream>
@@ -109,8 +110,15 @@ Result<CueSheet> parse_cue_text(std::string_view text, const std::filesystem::pa
         const auto command = upper_copy(space == std::string::npos ? body : body.substr(0, space));
         const auto rest = space == std::string::npos ? std::string_view{} : std::string_view(body).substr(space);
         const auto argument = trim(rest);
-        if (command == "REM" || command == "CATALOG" || command == "CDTEXTFILE" || command == "FLAGS" ||
-            command == "PERFORMER" || command == "SONGWRITER" || command == "TITLE" || command == "ISRC") {
+        if (command == "REM" || command == "CATALOG" || command == "CDTEXTFILE" || command == "PERFORMER" ||
+            command == "SONGWRITER" || command == "TITLE" || command == "ISRC") {
+            continue;
+        }
+        if (command == "FLAGS") {
+            if (current_track < 0) {
+                return Error{"FLAGS appears before TRACK"};
+            }
+            sheet.tracks[static_cast<std::size_t>(current_track)].flags = argument;
             continue;
         }
         if (command == "PREGAP" || command == "POSTGAP") {
@@ -219,6 +227,25 @@ Result<CueSheet> parse_cue_text(std::string_view text, const std::filesystem::pa
             } else if (index_text == "01") {
                 track.index01_msf = msf;
                 track.index01_sectors = sectors;
+            } else {
+                int index_number = 0;
+                if (index_text.empty()) {
+                    return Error{"invalid cue index number"};
+                }
+                for (const char character : index_text) {
+                    if (character < '0' || character > '9' || index_number > 9) {
+                        return Error{"invalid cue index number " + index_text};
+                    }
+                    index_number = (index_number * 10) + (character - '0');
+                }
+                if (index_number < 2 || index_number > 99) {
+                    return Error{"invalid cue index number " + index_text};
+                }
+                CueIndex extra;
+                extra.number = index_number;
+                extra.msf = msf;
+                extra.sectors = sectors;
+                track.extra_indexes.push_back(extra);
             }
             continue;
         }
@@ -228,10 +255,15 @@ Result<CueSheet> parse_cue_text(std::string_view text, const std::filesystem::pa
     if (sheet.tracks.empty()) {
         return Error{"cue sheet does not contain a track"};
     }
+    std::vector<int> seen_numbers;
     for (const auto& track : sheet.tracks) {
         if (track.index01_msf.empty()) {
             return Error{"track " + std::to_string(track.number) + " is missing INDEX 01"};
         }
+        if (std::find(seen_numbers.begin(), seen_numbers.end(), track.number) != seen_numbers.end()) {
+            return Error{"duplicate cue track number " + std::to_string(track.number)};
+        }
+        seen_numbers.push_back(track.number);
     }
 
     for (std::size_t file_index = 0; file_index < sheet.files.size(); ++file_index) {
@@ -291,6 +323,9 @@ Result<void> write_cue_sheet(const CueSheet& sheet, const std::filesystem::path&
             out << "FILE \"" << name << "\" BINARY\n";
         }
         out << "  TRACK " << (track.number < 10 ? "0" : "") << track.number << ' ' << track.type << '\n';
+        if (!track.flags.empty()) {
+            out << "    FLAGS " << track.flags << '\n';
+        }
         if (!track.pregap_command.empty()) {
             out << "    PREGAP " << track.pregap_command << '\n';
         }
@@ -298,6 +333,9 @@ Result<void> write_cue_sheet(const CueSheet& sheet, const std::filesystem::path&
             out << "    INDEX 00 " << track.index00_msf << '\n';
         }
         out << "    INDEX 01 " << track.index01_msf << '\n';
+        for (const auto& extra : track.extra_indexes) {
+            out << "    INDEX " << (extra.number < 10 ? "0" : "") << extra.number << ' ' << extra.msf << '\n';
+        }
         if (!track.postgap_command.empty()) {
             out << "    POSTGAP " << track.postgap_command << '\n';
         }

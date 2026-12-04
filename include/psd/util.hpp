@@ -16,6 +16,7 @@ namespace psd {
 
 [[nodiscard]] Result<std::vector<std::uint8_t>> read_binary_file(const std::filesystem::path& path);
 [[nodiscard]] Result<void> write_binary_file(const std::filesystem::path& path, std::span<const std::uint8_t> data);
+[[nodiscard]] std::filesystem::path path_from_utf8(std::string_view text);
 [[nodiscard]] Result<void> append_binary_file(const std::filesystem::path& path, std::span<const std::uint8_t> data);
 
 [[nodiscard]] std::string trim_copy(std::string_view text);

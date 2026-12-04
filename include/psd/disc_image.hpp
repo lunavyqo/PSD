@@ -16,8 +16,16 @@ namespace psd {
 
 enum class DiscKind {
     CueBin2352,
+    Cue2048,
     Bin2352,
     Iso2048,
+};
+
+struct LocatedSpan {
+    std::uint32_t track_number = 0;
+    std::uint32_t sector_offset = 0;
+    std::uint32_t sector_size = 0;
+    std::uint32_t sector_count = 0;
 };
 
 struct DiscTrack {
@@ -51,6 +59,10 @@ public:
     [[nodiscard]] Result<void> read_track_bytes(std::uint32_t track_number,
                                                 std::uint64_t offset,
                                                 std::span<std::uint8_t> out) const;
+    [[nodiscard]] Result<void> read_backing_bytes(std::uint32_t track_number,
+                                                  std::uint64_t file_offset,
+                                                  std::span<std::uint8_t> out) const;
+    [[nodiscard]] Result<LocatedSpan> locate_span(std::uint32_t lba, std::uint32_t byte_length) const;
 
 private:
     struct OpenFile {

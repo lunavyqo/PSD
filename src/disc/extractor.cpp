@@ -194,7 +194,8 @@ Result<std::vector<std::uint8_t>> read_logical_payload(const DiscImage& disc, co
         std::uint32_t remaining = extent.data_length;
         for (std::uint32_t index = 0; index < extent.sector_count && remaining > 0; ++index) {
             std::array<std::uint8_t, kUserDataForm1Size> user{};
-            PSD_TRY(disc.read_user_data_2048(extent.lba + index, user));
+            const auto lba = interleaved_lba(extent.lba, index, extent.file_unit_size, extent.interleave_gap);
+            PSD_TRY(disc.read_user_data_2048(lba, user));
             const auto count = std::min<std::uint32_t>(remaining, static_cast<std::uint32_t>(user.size()));
             bytes.insert(bytes.end(), user.begin(), user.begin() + static_cast<std::ptrdiff_t>(count));
             remaining -= count;
@@ -338,6 +339,13 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
         out.pregap_sectors = track.cue.pregap_sectors;
         out.pregap_command = track.cue.pregap_command;
         out.postgap_command = track.cue.postgap_command;
+        out.flags = track.cue.flags;
+        for (const auto& extra : track.cue.extra_indexes) {
+            ManifestIndex index;
+            index.number = static_cast<std::uint32_t>(extra.number);
+            index.msf = extra.msf;
+            out.extra_indexes.push_back(std::move(index));
+        }
         out.index00 = track.cue.index00_msf;
         out.index01 = track.cue.index01_msf;
         out.file_group = track.cue.file_index;
@@ -351,6 +359,32 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
         PSD_TRY_ASSIGN(hash, disc.hash_track(out.number));
         out.sha256 = hash;
         manifest.tracks.push_back(std::move(out));
+    }
+    for (std::size_t index = 0; index < disc.tracks().size(); ++index) {
+        const auto& cue = disc.tracks()[index].cue;
+        bool first = true;
+        for (const auto& other : disc.tracks()) {
+            if (other.cue.file_index == cue.file_index && other.cue.byte_offset < cue.byte_offset) {
+                first = false;
+            }
+        }
+        if (!first || cue.byte_offset == 0) {
+            continue;
+        }
+        auto& lead = manifest.tracks[index];
+        lead.file_lead_bytes = cue.byte_offset;
+        lead.file_lead_file = "tracks/lead_" + std::to_string(cue.file_index) + ".bin";
+        if (output != nullptr) {
+            PSD_TRY_ASSIGN(stream, open_out(*output / lead.file_lead_file));
+            std::uint64_t done = 0;
+            std::vector<std::uint8_t> chunk(64U * 1024U);
+            while (done < cue.byte_offset) {
+                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(chunk.size(), cue.byte_offset - done));
+                PSD_TRY(disc.read_backing_bytes(lead.number, done, std::span<std::uint8_t>(chunk.data(), count)));
+                PSD_TRY(write_out(stream, std::span<const std::uint8_t>(chunk.data(), count)));
+                done += count;
+            }
+        }
     }
 
     std::vector<SubheaderSpec> vd_subs;
@@ -500,9 +534,25 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
             const auto& primary = *extents.front();
             const auto name = primary.normalized_name();
             const auto iso_path = directory.path.empty() ? name : directory.path + "/" + name;
+            const auto fold = [](std::string text) {
+                for (char& character : text) {
+                    if (character >= 'A' && character <= 'Z') {
+                        character = static_cast<char>(character - 'A' + 'a');
+                    }
+                }
+                return text;
+            };
             PSD_TRY_ASSIGN(host_path, sanitize_iso_path(iso_path));
-            if (!used_hosts.insert(host_path).second) {
-                return Error{"two files sanitize to the same host path " + host_path};
+            if (!used_hosts.insert(fold(host_path)).second) {
+                const auto version = primary.file_identifier.find(';');
+                if (version == std::string::npos) {
+                    return Error{"two files sanitize to the same host path " + host_path};
+                }
+                PSD_TRY_ASSIGN(versioned_host, sanitize_iso_path(iso_path + primary.file_identifier.substr(version)));
+                host_path = versioned_host;
+                if (!used_hosts.insert(fold(host_path)).second) {
+                    return Error{"two files sanitize to the same host path " + host_path};
+                }
             }
             ManifestFile file;
             file.iso_path = iso_path;
@@ -521,14 +571,23 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
             file.directory_index = static_cast<std::uint32_t>(directory_index);
             file.record_offset = primary.record_offset;
             file.sector_mode = manifest.sector_mode;
+            file.lba = primary.extent_lba + primary.ext_attr_length;
+            if (file.lba < primary.extent_lba) {
+                return Error{iso_path + " has an extended attribute length that overflows"};
+            }
             bool raw = disc.is_raw_2352() && wants_raw(primary);
             std::uint32_t logical = 0;
             std::uint32_t sectors = 0;
             for (const auto* extent : extents) {
                 ManifestExtent stored;
-                stored.lba = extent->extent_lba;
+                stored.lba = extent->extent_lba + extent->ext_attr_length;
+                if (stored.lba < extent->extent_lba) {
+                    return Error{iso_path + " has an extended attribute length that overflows"};
+                }
                 stored.data_length = extent->data_length;
                 stored.sector_count = extent_sector_count(disc, *extent);
+                stored.file_unit_size = extent->file_unit_size;
+                stored.interleave_gap = extent->interleave_gap;
                 stored.directory_index = static_cast<std::uint32_t>(directory_index);
                 stored.record_offset = extent->record_offset;
                 logical += extent->data_length;
@@ -540,7 +599,20 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
             }
             file.size = logical;
             file.sector_count = sectors;
-            if (disc.is_raw_2352()) {
+            const bool outside_audio =
+                (file.xa_attributes & kXaAttributeCdda) != 0 && file.lba >= manifest.total_data_sectors;
+            if (outside_audio) {
+                if (file.extents.size() != 1) {
+                    return Error{iso_path + " is a CD-DA file with multiple extents"};
+                }
+                PSD_TRY_ASSIGN(span, disc.locate_span(file.lba, file.extents.front().data_length));
+                file.span_track = span.track_number;
+                file.span_offset = span.sector_offset;
+                file.sector_count = span.sector_count;
+                file.extents.front().sector_count = span.sector_count;
+                raw = false;
+            }
+            if (!outside_audio && disc.is_raw_2352()) {
                 std::vector<SubheaderSpec> subs;
                 for (const auto& extent : file.extents) {
                     PSD_TRY_ASSIGN(extent_subs, read_subheaders(disc, extent.lba, extent.sector_count));
@@ -568,7 +640,7 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                     }
                 }
             }
-            if (!raw && disc.is_raw_2352()) {
+            if (!outside_audio && !raw && disc.is_raw_2352()) {
                 const auto mode = effective_sector_mode(manifest);
                 for (const auto& extent : file.extents) {
                     for (std::uint32_t index = 0; index < extent.sector_count; ++index) {
@@ -589,7 +661,7 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                     }
                 }
             }
-            file.extraction_mode = raw ? "raw_2352" : "data_2048";
+            file.extraction_mode = outside_audio ? "track_span" : (raw ? "raw_2352" : "data_2048");
             bool alias = false;
             if (!file.extents.empty() && file.extents.front().sector_count > 0 &&
                 file.extents.front().lba < owner.size() && owner[file.extents.front().lba] >= kFileOwnerBase) {
@@ -612,7 +684,7 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                     file.tail_hex = prior.tail_hex;
                 }
             }
-            if (!alias) {
+            if (!alias && file.extraction_mode != "track_span") {
                 const auto id = kFileOwnerBase + static_cast<std::uint32_t>(manifest.files.size());
                 bool overlapped = false;
                 for (const auto& extent : file.extents) {
@@ -620,7 +692,12 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                         return Error{iso_path + " extends past the data track at LBA " + std::to_string(extent.lba)};
                     }
                     for (std::uint32_t index = 0; index < extent.sector_count; ++index) {
-                        const auto at = extent.lba + index;
+                        const auto at = file.extraction_mode == "raw_2352"
+                                            ? extent.lba + index
+                                            : interleaved_lba(extent.lba, index, extent.file_unit_size, extent.interleave_gap);
+                        if (at >= owner.size()) {
+                            return Error{iso_path + " extends past the data track at LBA " + std::to_string(at)};
+                        }
                         const auto current = owner[at];
                         if (current == 0 || current == id) {
                             owner[at] = id;
@@ -658,6 +735,29 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
             PSD_TRY_ASSIGN(stream, open_out(destination));
             Sha256Stream hasher;
             for (auto& extent : file.extents) {
+                if (file.extraction_mode == "track_span") {
+                    const DiscTrack* source = nullptr;
+                    for (const auto& track : disc.tracks()) {
+                        if (static_cast<std::uint32_t>(track.cue.number) == file.span_track) {
+                            source = &track;
+                        }
+                    }
+                    if (source == nullptr) {
+                        return Error{file.iso_path + " does not match an audio track"};
+                    }
+                    const auto start = source->cue.byte_offset + (static_cast<std::uint64_t>(file.span_offset) * source->cue.sector_size);
+                    std::uint64_t done = 0;
+                    std::vector<std::uint8_t> chunk(64U * 1024U);
+                    while (done < static_cast<std::uint64_t>(extent.sector_count) * source->cue.sector_size) {
+                        const auto count = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(chunk.size(), (static_cast<std::uint64_t>(extent.sector_count) * source->cue.sector_size) - done));
+                        PSD_TRY(disc.read_backing_bytes(file.span_track, start + done, std::span<std::uint8_t>(chunk.data(), count)));
+                        PSD_TRY(write_out(stream, std::span<const std::uint8_t>(chunk.data(), count)));
+                        hasher.update(std::span<const std::uint8_t>(chunk.data(), count));
+                        done += count;
+                    }
+                    continue;
+                }
                 if (file.extraction_mode == "raw_2352") {
                     for (std::uint32_t sector_index = 0; sector_index < extent.sector_count; ++sector_index) {
                         std::array<std::uint8_t, kRawSectorSize> sector{};
@@ -670,7 +770,8 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                     std::vector<std::uint8_t> tail;
                     for (std::uint32_t sector_index = 0; sector_index < extent.sector_count; ++sector_index) {
                         std::array<std::uint8_t, kUserDataForm1Size> user{};
-                        PSD_TRY(disc.read_user_data_2048(extent.lba + sector_index, user));
+                        const auto lba = interleaved_lba(extent.lba, sector_index, extent.file_unit_size, extent.interleave_gap);
+                        PSD_TRY(disc.read_user_data_2048(lba, user));
                         const auto logical_here = std::min<std::uint32_t>(logical_left, static_cast<std::uint32_t>(user.size()));
                         if (logical_here > 0) {
                             const auto logical = std::span<const std::uint8_t>(user.data(), logical_here);
@@ -922,6 +1023,15 @@ Result<DiscSummary> inspect_disc(const std::filesystem::path& input, bool verify
         manifest.boot.extra = cnf.extra;
         break;
     }
+    if (manifest.boot.boot_path.empty()) {
+        for (const auto& file : manifest.files) {
+            if (iequals(file.iso_path, "PSX.EXE")) {
+                manifest.boot.boot_path = file.iso_path;
+                manifest.boot.boot_raw = file.raw_identifier;
+                break;
+            }
+        }
+    }
     if (!manifest.boot.boot_path.empty()) {
         for (const auto& file : manifest.files) {
             if (!iequals(file.iso_path, manifest.boot.boot_path)) {
@@ -959,6 +1069,17 @@ Result<DiscSummary> extract_disc(const std::filesystem::path& input,
         return Error{"failed to create " + output.string()};
     }
     PSD_TRY_ASSIGN(volume, parse_iso9660(disc));
+    PSD_TRY_ASSIGN(preview, build_manifest(disc, volume, nullptr));
+    for (const auto& file : preview.files) {
+        if (!iequals(file.iso_path, "SYSTEM.CNF")) {
+            continue;
+        }
+        PSD_TRY_ASSIGN(bytes, read_logical_payload(disc, file));
+        const std::string text(bytes.begin(), bytes.end());
+        PSD_TRY_ASSIGN(cnf, parse_system_cnf(text));
+        (void)cnf;
+        break;
+    }
     PSD_TRY_ASSIGN(manifest, build_manifest(disc, volume, &output));
     for (const auto& file : manifest.files) {
         if (!iequals(file.iso_path, "SYSTEM.CNF")) {
@@ -974,6 +1095,15 @@ Result<DiscSummary> extract_disc(const std::filesystem::path& input,
         manifest.boot.stack = cnf.stack;
         manifest.boot.extra = cnf.extra;
         break;
+    }
+    if (manifest.boot.boot_path.empty()) {
+        for (const auto& file : manifest.files) {
+            if (iequals(file.iso_path, "PSX.EXE")) {
+                manifest.boot.boot_path = file.iso_path;
+                manifest.boot.boot_raw = file.raw_identifier;
+                break;
+            }
+        }
     }
     if (!manifest.boot.boot_path.empty()) {
         for (const auto& file : manifest.files) {

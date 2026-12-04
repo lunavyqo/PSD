@@ -49,6 +49,9 @@ std::string normalize_boot_path(std::string_view raw) {
     if (version != std::string::npos) {
         text.erase(version);
     }
+    if (text.size() > 1 && text.back() == '.') {
+        text.pop_back();
+    }
     for (char& character : text) {
         if (character == '\\') {
             character = '/';
@@ -70,6 +73,10 @@ std::string yaml_name(std::string_view path) {
 }  // namespace
 
 Result<SystemCnf> parse_system_cnf(std::string_view text) {
+    const auto terminator = text.find('\0');
+    if (terminator != std::string_view::npos) {
+        text = text.substr(0, terminator);
+    }
     SystemCnf config;
     std::size_t cursor = 0;
     while (cursor < text.size()) {

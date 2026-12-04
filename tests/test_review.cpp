@@ -1,0 +1,356 @@
+#include "psd/builder.hpp"
+#include "psd/cdrom_sector.hpp"
+#include "psd/disc_image.hpp"
+#include "psd/extractor.hpp"
+#include "psd/manifest.hpp"
+#include "psd/sha256.hpp"
+#include "psd/util.hpp"
+#include "psd/verifier.hpp"
+#include "synthetic_disc.hpp"
+#include "test_support.hpp"
+
+#include <doctest/doctest.h>
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace {
+
+std::string msf(std::uint32_t sectors) {
+    const auto minutes = sectors / (75U * 60U);
+    const auto seconds = (sectors / 75U) % 60U;
+    const auto frames = sectors % 75U;
+    char text[16] = {};
+    std::snprintf(text, sizeof(text), "%02u:%02u:%02u", minutes, seconds, frames);
+    return text;
+}
+
+void store_both(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
+    bytes[offset + 0] = static_cast<std::uint8_t>(value & 0xFFU);
+    bytes[offset + 1] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+    bytes[offset + 2] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
+    bytes[offset + 3] = static_cast<std::uint8_t>((value >> 24U) & 0xFFU);
+    bytes[offset + 4] = static_cast<std::uint8_t>((value >> 24U) & 0xFFU);
+    bytes[offset + 5] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
+    bytes[offset + 6] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
+    bytes[offset + 7] = static_cast<std::uint8_t>(value & 0xFFU);
+}
+
+std::size_t find_record(const std::vector<std::uint8_t>& bytes, const std::string& name) {
+    for (std::size_t index = 32; index + 1 + name.size() < bytes.size(); ++index) {
+        if (bytes[index] == name.size() && std::memcmp(bytes.data() + index + 1, name.data(), name.size()) == 0) {
+            return index - 32;
+        }
+    }
+    throw std::runtime_error("missing directory record " + name);
+}
+
+void refresh_mode2(std::vector<std::uint8_t>& image, std::uint32_t lba) {
+    const auto at = static_cast<std::size_t>(lba) * psd::kRawSectorSize;
+    std::array<std::uint8_t, psd::kUserDataForm1Size> user{};
+    std::memcpy(user.data(), image.data() + at + 24, user.size());
+    const psd::XaSubheader xa{image[at + 16], image[at + 17], image[at + 18], image[at + 19]};
+    const auto sector = psd::encode_mode2_form1_sector(lba, xa, user);
+    std::memcpy(image.data() + at, sector.data(), sector.size());
+}
+
+}  // namespace
+
+TEST_CASE("bytes before the first cue index survive a rebuild") {
+    const auto dir = psd::test::make_temp_dir("prefix");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto original = psd::test::must(psd::read_binary_file(disc.bin_path));
+    std::vector<std::uint8_t> prefixed(psd::kRawSectorSize, static_cast<std::uint8_t>('X'));
+    prefixed.insert(prefixed.end(), original.begin(), original.end());
+    const auto bin = dir / "prefix.bin";
+    psd::test::must(psd::write_binary_file(bin, prefixed));
+    const auto data_at = msf(1);
+    const auto audio_index = msf(disc.data_sectors + 1);
+    const auto audio_body = msf(disc.data_sectors + 1 + disc.audio_pregap_sectors);
+    const std::string cue_text = "FILE \"prefix.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 " + data_at +
+                                 "\n  TRACK 02 AUDIO\n    INDEX 00 " + audio_index + "\n    INDEX 01 " + audio_body + "\n";
+    const auto cue = dir / "prefix.cue";
+    psd::test::must(psd::write_binary_file(cue, std::vector<std::uint8_t>(cue_text.begin(), cue_text.end())));
+
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(cue, out, {}));
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "rebuilt"));
+    const auto original_hash = psd::test::must(psd::sha256_file(bin));
+    const auto rebuilt_bin = rebuilt.parent_path() / "rebuilt.bin";
+    CHECK(psd::test::must(psd::sha256_file(rebuilt_bin)) == original_hash);
+    const auto report = psd::test::must(psd::verify_discs(cue, rebuilt, 4));
+    CHECK(report.match);
+    CHECK(report.differing_bytes == 0);
+
+    auto changed = prefixed;
+    changed[0] = static_cast<std::uint8_t>('Y');
+    const auto changed_bin = dir / "changed.bin";
+    psd::test::must(psd::write_binary_file(changed_bin, changed));
+    const std::string changed_text = "FILE \"changed.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 " + data_at +
+                                     "\n  TRACK 02 AUDIO\n    INDEX 00 " + audio_index + "\n    INDEX 01 " + audio_body + "\n";
+    const auto changed_cue = dir / "changed.cue";
+    psd::test::must(psd::write_binary_file(changed_cue, std::vector<std::uint8_t>(changed_text.begin(), changed_text.end())));
+    const auto mismatch = psd::test::must(psd::verify_discs(cue, changed_cue, 4));
+    CHECK_FALSE(mismatch.match);
+    CHECK(mismatch.differing_bytes > 0);
+    CHECK(mismatch.sha256_original != mismatch.sha256_rebuilt);
+}
+
+TEST_CASE("a failed rebuild leaves the previous image in place") {
+    const auto dir = psd::test::make_temp_dir("preserve");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    const auto built = psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto kept_bin = built.parent_path() / "kept.bin";
+    const auto before = psd::test::must(psd::sha256_file(kept_bin));
+    std::filesystem::rename(out / "tracks" / "track_02.bin", out / "tracks" / "track_02.missing");
+    const auto failed = psd::build_disc(out / "disc.json", dir / "kept");
+    CHECK_FALSE(failed.ok());
+    CHECK(psd::test::must(psd::sha256_file(kept_bin)) == before);
+    std::filesystem::rename(out / "tracks" / "track_02.missing", out / "tracks" / "track_02.bin");
+
+    const auto neighbor = dir / "kept.bin.psd-bak";
+    psd::test::must(psd::write_binary_file(neighbor, std::vector<std::uint8_t>{'k', 'e', 'p', 't'}));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto saved = psd::test::must(psd::read_binary_file(neighbor));
+    CHECK(std::string(saved.begin(), saved.end()) == "kept");
+    const auto stable = psd::test::must(psd::sha256_file(kept_bin));
+
+#ifdef _WIN32
+    const auto cue = built.parent_path() / "kept.cue";
+    const auto locked = CreateFileW(cue.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(locked != INVALID_HANDLE_VALUE);
+    auto readme = psd::test::must(psd::read_binary_file(out / "files" / "README.TXT"));
+    readme[0] = static_cast<std::uint8_t>('M');
+    psd::test::must(psd::write_binary_file(out / "files" / "README.TXT", readme));
+    const auto blocked = psd::build_disc(out / "disc.json", dir / "kept");
+    CloseHandle(locked);
+    CHECK_FALSE(blocked.ok());
+    CHECK(psd::test::must(psd::sha256_file(kept_bin)) == stable);
+#endif
+}
+
+TEST_CASE("a cooked cue keeps its audio track") {
+    const auto dir = psd::test::make_temp_dir("cooked_cue");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto bin = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto audio_at = static_cast<std::size_t>(disc.data_sectors) * psd::kRawSectorSize;
+    std::vector<std::uint8_t> audio(bin.begin() + static_cast<std::ptrdiff_t>(audio_at), bin.end());
+    psd::test::must(psd::write_binary_file(dir / "audio.bin", audio));
+    std::filesystem::copy_file(disc.iso_path, dir / "data.iso");
+    const std::string cue_text = "FILE \"data.iso\" BINARY\n  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n"
+                                 "FILE \"audio.bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 00 00:00:00\n    INDEX 01 " +
+                                 msf(disc.audio_pregap_sectors) + "\n";
+    const auto cue = dir / "cooked.cue";
+    psd::test::must(psd::write_binary_file(cue, std::vector<std::uint8_t>(cue_text.begin(), cue_text.end())));
+    const auto opened = psd::test::must(psd::DiscImage::open(cue));
+    CHECK(opened.source_format() == "cue_2048");
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(cue, out, {}));
+    const auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    CHECK(manifest.source_format == "cue_2048");
+    CHECK(manifest.tracks.size() == 2);
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "rebuilt"));
+    CHECK(rebuilt.extension() == ".cue");
+    const auto report = psd::test::must(psd::verify_discs(cue, rebuilt, 4));
+    CHECK(report.match);
+    CHECK(report.differing_bytes == 0);
+    const auto rebuilt_audio = psd::test::must(psd::read_binary_file(dir / "rebuilt_track02.bin"));
+    CHECK(rebuilt_audio.back() == disc.audio_body_byte);
+}
+
+TEST_CASE("moving a playback index is not a match") {
+    const auto dir = psd::test::make_temp_dir("index_move");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto text_bytes = psd::test::must(psd::read_binary_file(disc.cue_path));
+    std::string text(text_bytes.begin(), text_bytes.end());
+    const auto index = text.rfind("INDEX 01 ");
+    REQUIRE(index != std::string::npos);
+    text.replace(index, std::string("INDEX 01 00:00:00").size(), "INDEX 01 " + msf(disc.data_sectors + 8));
+    const auto moved = disc.cue_path.parent_path() / "moved.cue";
+    psd::test::must(psd::write_binary_file(moved, std::vector<std::uint8_t>(text.begin(), text.end())));
+    const auto report = psd::test::must(psd::verify_discs(disc.cue_path, moved, 4));
+    CHECK_FALSE(report.match);
+    CHECK(report.differing_sectors > 0);
+    REQUIRE_FALSE(report.diffs.empty());
+    CHECK(report.diffs.front().region == "cue");
+}
+
+TEST_CASE("an empty extent list does not wipe a rebuilt executable") {
+    const auto dir = psd::test::make_temp_dir("empty_extent");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    const auto built = psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto kept = built.parent_path() / "kept.bin";
+    const auto before = psd::test::must(psd::sha256_file(kept));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    bool cleared = false;
+    for (auto& file : manifest.files) {
+        if (file.iso_path == "SLUS_009.99") {
+            file.extents.clear();
+            cleared = true;
+        }
+    }
+    CHECK(cleared);
+    psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
+    const auto failed = psd::build_disc(out / "disc.json", dir / "kept");
+    CHECK_FALSE(failed.ok());
+    CHECK(failed.message().find("no extents") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(kept)) == before);
+}
+
+TEST_CASE("system cnf stops at the first padding nul") {
+    const auto dir = psd::test::make_temp_dir("cnf_nul");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto image = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto record = find_record(image, "SYSTEM.CNF;1");
+    const auto lba = static_cast<std::uint32_t>(record / psd::kRawSectorSize);
+    store_both(image, record + 10, static_cast<std::uint32_t>(disc.cnf_text.size() + 1));
+    refresh_mode2(image, lba);
+    const auto patched = dir / "patched";
+    std::filesystem::create_directories(patched);
+    std::filesystem::copy_file(disc.cue_path, patched / disc.cue_path.filename());
+    psd::test::must(psd::write_binary_file(patched / disc.bin_path.filename(), image));
+    const auto summary = psd::test::must(psd::extract_disc(patched / disc.cue_path.filename(), dir / "out", {}));
+    CHECK(summary.boot_path == "SLUS_009.99");
+}
+
+TEST_CASE("extended attributes are not exported as the file") {
+    const auto dir = psd::test::make_temp_dir("ext_attr");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    const auto record = find_record(iso, "F00;1");
+    const auto lba = static_cast<std::uint32_t>(iso.size() / 2048U);
+    iso[record + 1] = 1;
+    store_both(iso, record + 2, lba);
+    store_both(iso, record + 10, 3);
+    iso.insert(iso.end(), 2048, static_cast<std::uint8_t>('X'));
+    iso.insert(iso.end(), {'P', 'A', 'Y'});
+    iso.resize(iso.size() + (2048U - 3U), 0);
+    const auto path = dir / "attr.iso";
+    psd::test::must(psd::write_binary_file(path, iso));
+    psd::test::must(psd::extract_disc(path, dir / "out", {}));
+    const auto file = psd::test::must(psd::read_binary_file(dir / "out" / "files" / "NESTED" / "F00"));
+    CHECK(std::string(file.begin(), file.end()) == "PAY");
+}
+
+TEST_CASE("an interleaved file exports its logical sectors") {
+    const auto dir = psd::test::make_temp_dir("interleave");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    const auto record = find_record(iso, "F00;1");
+    const auto lba = static_cast<std::uint32_t>(iso.size() / 2048U);
+    store_both(iso, record + 2, lba);
+    store_both(iso, record + 10, 4096);
+    iso[record + 26] = 1;
+    iso[record + 27] = 1;
+    iso.insert(iso.end(), 2048, static_cast<std::uint8_t>('A'));
+    iso.insert(iso.end(), 2048, static_cast<std::uint8_t>('B'));
+    iso.insert(iso.end(), 2048, static_cast<std::uint8_t>('C'));
+    const auto path = dir / "interleaved.iso";
+    psd::test::must(psd::write_binary_file(path, iso));
+    psd::test::must(psd::extract_disc(path, dir / "out", {}));
+    const auto file = psd::test::must(psd::read_binary_file(dir / "out" / "files" / "NESTED" / "F00"));
+    REQUIRE(file.size() == 4096);
+    CHECK(file[0] == static_cast<std::uint8_t>('A'));
+    CHECK(file[2048] == static_cast<std::uint8_t>('C'));
+    const auto rebuilt = psd::test::must(psd::build_disc(dir / "out" / "disc.json", dir / "rebuilt"));
+    const auto report = psd::test::must(psd::verify_discs(path, rebuilt, 4));
+    CHECK(report.match);
+}
+
+TEST_CASE("a cd-da file past the data track is copied from the audio track") {
+    const auto dir = psd::test::make_temp_dir("cdda");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto image = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto record = find_record(image, "MUSIC.XA;1");
+    const auto directory_lba = static_cast<std::uint32_t>(record / psd::kRawSectorSize);
+    const auto target = disc.data_sectors + disc.audio_pregap_sectors;
+    store_both(image, record + 2, target);
+    store_both(image, record + 10, psd::kRawSectorSize);
+    const auto name_at = record + 33;
+    const std::string name = "TRACK.DA;1";
+    std::memcpy(image.data() + name_at, name.data(), name.size());
+    image[record + 48] = 0x45;
+    image[record + 49] = 0x55;
+    refresh_mode2(image, directory_lba);
+    const auto patched = dir / "patched";
+    std::filesystem::create_directories(patched);
+    std::filesystem::copy_file(disc.cue_path, patched / disc.cue_path.filename());
+    psd::test::must(psd::write_binary_file(patched / disc.bin_path.filename(), image));
+    const auto summary = psd::test::must(psd::inspect_disc(patched / disc.cue_path.filename(), false));
+    CHECK(summary.volume_id == "PSDDISC");
+    psd::test::must(psd::extract_disc(patched / disc.cue_path.filename(), dir / "out", {}));
+    const auto file = psd::test::must(psd::read_binary_file(dir / "out" / "files" / "TRACK.DA"));
+    REQUIRE(file.size() == psd::kRawSectorSize);
+    CHECK(file[0] == disc.audio_body_byte);
+    const auto rebuilt = psd::test::must(psd::build_disc(dir / "out" / "disc.json", dir / "rebuilt"));
+    const auto report = psd::test::must(psd::verify_discs(patched / disc.cue_path.filename(), rebuilt, 8));
+    CHECK(report.match);
+    CHECK(report.differing_bytes == 0);
+}
+
+TEST_CASE("only a dirty directory sector is re-encoded") {
+    const auto dir = psd::test::make_temp_dir("dirty_dir");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto image = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const std::uint32_t flipped[] = {16, 17, 18, 19, 21};
+    for (const auto lba : flipped) {
+        image[(static_cast<std::size_t>(lba) * psd::kRawSectorSize) + 0x81CU] ^= 0x01U;
+    }
+    const auto patched = dir / "patched";
+    std::filesystem::create_directories(patched);
+    std::filesystem::copy_file(disc.cue_path, patched / disc.cue_path.filename());
+    psd::test::must(psd::write_binary_file(patched / disc.bin_path.filename(), image));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(patched / disc.cue_path.filename(), out, {}));
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "rebuilt"));
+    CHECK(psd::test::must(psd::sha256_file(patched / disc.bin_path.filename())) ==
+          psd::test::must(psd::sha256_file(rebuilt.parent_path() / "rebuilt.bin")));
+
+    psd::test::must(psd::write_binary_file(out / "files" / "NESTED" / "F39", std::vector<std::uint8_t>{'l', 'o', 'n', 'g', 'e', 'r'}));
+    const auto grown = psd::test::must(psd::build_disc(out / "disc.json", dir / "grown"));
+    const auto grown_bytes = psd::test::must(psd::read_binary_file(grown.parent_path() / "grown.bin"));
+    const auto kept_at = static_cast<std::size_t>(disc.nested_lba) * psd::kRawSectorSize;
+    const auto edited_at = static_cast<std::size_t>(disc.nested_lba + 1) * psd::kRawSectorSize;
+    CHECK(std::memcmp(grown_bytes.data() + kept_at, image.data() + kept_at, psd::kRawSectorSize) == 0);
+    CHECK(std::memcmp(grown_bytes.data() + edited_at, image.data() + edited_at, psd::kRawSectorSize) != 0);
+}
+
+TEST_CASE("a raw bin is labeled from its mode byte and a fractional schema is rejected") {
+    const auto dir = psd::test::make_temp_dir("mode_schema");
+    std::array<std::uint8_t, psd::kUserDataForm1Size> user{};
+    const auto sector = psd::encode_mode1_sector(0, user);
+    const auto bin = dir / "mode1.bin";
+    psd::test::must(psd::write_binary_file(bin, std::vector<std::uint8_t>(sector.begin(), sector.end())));
+    const auto opened = psd::test::must(psd::DiscImage::open(bin));
+    REQUIRE(opened.tracks().size() == 1);
+    CHECK(opened.tracks().front().cue.type == "MODE1/2352");
+
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.iso_path, out, {}));
+    auto json = psd::test::must(psd::read_binary_file(out / "disc.json"));
+    std::string text(json.begin(), json.end());
+    const auto version = text.find("\"schema_version\": 1");
+    REQUIRE(version != std::string::npos);
+    text.replace(version, std::string("\"schema_version\": 1").size(), "\"schema_version\": 1.5");
+    psd::test::must(psd::write_binary_file(out / "disc.json", std::vector<std::uint8_t>(text.begin(), text.end())));
+    const auto rejected = psd::load_manifest(out / "disc.json");
+    CHECK_FALSE(rejected.ok());
+}
