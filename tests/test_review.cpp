@@ -357,6 +357,19 @@ TEST_CASE("system cnf stops at the first padding nul") {
     psd::test::must(psd::write_binary_file(patched / disc.bin_path.filename(), image));
     const auto summary = psd::test::must(psd::extract_disc(patched / disc.cue_path.filename(), dir / "out", {}));
     CHECK(summary.boot_path == "SLUS_009.99");
+
+    auto broken = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto boot = std::string(broken.begin(), broken.end()).find("BOOT =");
+    REQUIRE(boot != std::string::npos);
+    broken[boot] = static_cast<std::uint8_t>('X');
+    const auto bad = dir / "bad";
+    std::filesystem::create_directories(bad);
+    std::filesystem::copy_file(disc.cue_path, bad / disc.cue_path.filename());
+    psd::test::must(psd::write_binary_file(bad / disc.bin_path.filename(), broken));
+    const auto rejected = psd::extract_disc(bad / disc.cue_path.filename(), dir / "rejected", {});
+    CHECK_FALSE(rejected.ok());
+    CHECK(rejected.message().find("BOOT") != std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(dir / "rejected" / "disc.json"));
 }
 
 TEST_CASE("extended attributes are not exported as the file") {

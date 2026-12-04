@@ -1040,6 +1040,36 @@ const ManifestFile* boot_file(const DiscManifest& manifest) {
     return wanted.empty() ? fallback : nullptr;
 }
 
+Result<void> preflight_system_cnf(const DiscImage& disc, const IsoVolume& volume) {
+    for (const auto& directory : volume.directories) {
+        for (const auto& record : directory.records) {
+            if (record.is_directory() || !iequals(record.normalized_name(), "SYSTEM.CNF")) {
+                continue;
+            }
+            const auto start = record.extent_lba + record.ext_attr_length;
+            if (start < record.extent_lba) {
+                return Error{"SYSTEM.CNF has an extended attribute length that overflows"};
+            }
+            std::vector<std::uint8_t> bytes;
+            auto remaining = record.data_length;
+            const auto logical = remaining == 0U ? 0U : div_ceil_u32(remaining, 2048U);
+            for (std::uint32_t index = 0; index < logical; ++index) {
+                std::array<std::uint8_t, kUserDataForm1Size> user{};
+                const auto lba = interleaved_lba(start, index, record.file_unit_size, record.interleave_gap);
+                PSD_TRY(disc.read_user_data_2048(lba, user));
+                const auto count = std::min<std::uint32_t>(remaining, static_cast<std::uint32_t>(user.size()));
+                bytes.insert(bytes.end(), user.begin(), user.begin() + static_cast<std::ptrdiff_t>(count));
+                remaining -= count;
+            }
+            const std::string text(bytes.begin(), bytes.end());
+            PSD_TRY_ASSIGN(cnf, parse_system_cnf(text));
+            (void)cnf;
+            return {};
+        }
+    }
+    return {};
+}
+
 }  // namespace
 
 Result<DiscSummary> inspect_disc(const std::filesystem::path& input, bool verify_ecc) {
@@ -1100,22 +1130,12 @@ Result<DiscSummary> extract_disc(const std::filesystem::path& input,
             return Error{"strict ECC verification failed on " + std::to_string(scan.failures) + " sector(s)"};
         }
     }
+    PSD_TRY_ASSIGN(volume, parse_iso9660(disc));
+    PSD_TRY(preflight_system_cnf(disc, volume));
     std::error_code error;
     std::filesystem::create_directories(output, error);
     if (error) {
         return Error{"failed to create " + output.string()};
-    }
-    PSD_TRY_ASSIGN(volume, parse_iso9660(disc));
-    PSD_TRY_ASSIGN(preview, build_manifest(disc, volume, nullptr));
-    for (const auto& file : preview.files) {
-        if (!iequals(file.iso_path, "SYSTEM.CNF")) {
-            continue;
-        }
-        PSD_TRY_ASSIGN(bytes, read_logical_payload(disc, file));
-        const std::string text(bytes.begin(), bytes.end());
-        PSD_TRY_ASSIGN(cnf, parse_system_cnf(text));
-        (void)cnf;
-        break;
     }
     PSD_TRY_ASSIGN(manifest, build_manifest(disc, volume, &output));
     for (const auto& file : manifest.files) {
