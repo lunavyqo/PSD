@@ -63,7 +63,8 @@ endif()
 add_executable(psd_tests
     tests/test_main.cpp
     tests/test_libraries.cpp
-    tests/test_result.cpp)
+    tests/test_result.cpp
+    tests/test_binary_io.cpp)
 target_include_directories(psd_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 target_link_libraries(psd_tests PRIVATE doctest::doctest fmt::fmt nlohmann_json::nlohmann_json psd_warnings)
 
