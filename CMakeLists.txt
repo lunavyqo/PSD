@@ -90,7 +90,9 @@ add_executable(psd_tests
     tests/test_sha256.cpp
     tests/test_util.cpp
     tests/test_cdrom_sector.cpp
-    tests/test_cue_sheet.cpp)
+    tests/test_cue_sheet.cpp
+    tests/test_synthetic_disc.cpp
+    tests/synthetic_disc.cpp)
 target_include_directories(psd_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 target_link_libraries(psd_tests PRIVATE psd_core doctest::doctest nlohmann_json::nlohmann_json psd_warnings)
 
