@@ -29,7 +29,7 @@ TEST_CASE("cue parser accepts comments and rejects missing or mixed files") {
     psd::test::must(psd::write_binary_file(tiny, std::vector<std::uint8_t>(psd::kRawSectorSize, 0)));
     const auto ignored = dir / "ignored.cue";
     const std::string preamble =
-        "REM COMMENT\nFILE \"tiny.bin\" BINARY\n  TRACK 01 MODE2/2352\n    PREGAP 00:02:00\n    FLAGS DCP\n    INDEX 01 00:00:00\n    INDEX 02 00:00:12\n    POSTGAP 00:00:02\n";
+        "CATALOG 1234567890123\nREM COMMENT\nFILE \"tiny.bin\" BINARY\n  TRACK 01 MODE2/2352\n    PREGAP 00:02:00\n    FLAGS DCP\n    ISRC USABC2600001\n    INDEX 01 00:00:00\n    INDEX 02 00:00:12\n    POSTGAP 00:00:02\n";
     psd::test::must(psd::write_binary_file(ignored, std::vector<std::uint8_t>(preamble.begin(), preamble.end())));
     const auto parsed = psd::test::must(psd::load_cue_sheet(ignored));
     CHECK(parsed.tracks[0].pregap_sectors == 0);
@@ -45,6 +45,10 @@ TEST_CASE("cue parser accepts comments and rejects missing or mixed files") {
     CHECK(rewritten_text.find("PREGAP 00:02:00") != std::string::npos);
     CHECK(rewritten_text.find("POSTGAP 00:00:02") != std::string::npos);
     CHECK(parsed.tracks[0].flags == "DCP");
+    CHECK(parsed.catalog == "1234567890123");
+    CHECK(parsed.tracks[0].isrc == "USABC2600001");
+    CHECK(rewritten_text.find("CATALOG 1234567890123") != std::string::npos);
+    CHECK(rewritten_text.find("ISRC USABC2600001") != std::string::npos);
 
     const auto mixed = dir / "mixed.cue";
     const std::string mixed_text =

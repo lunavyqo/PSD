@@ -119,6 +119,7 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
         Json root = Json::object();
         root["schema_version"] = manifest.schema_version;
         root["source_format"] = manifest.source_format;
+        root["catalog"] = manifest.catalog;
         root["total_data_sectors"] = manifest.total_data_sectors;
         root["original_disc_sha256"] = manifest.original_disc_sha256;
         root["sector_mode"] = manifest.sector_mode;
@@ -155,6 +156,7 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
             json["pregap_command"] = track.pregap_command;
             json["postgap_command"] = track.postgap_command;
             json["flags"] = track.flags;
+            json["isrc"] = track.isrc;
             Json indexes = Json::array();
             for (const auto& extra : track.extra_indexes) {
                 Json item = Json::object();
@@ -413,6 +415,7 @@ Result<DiscManifest> load_manifest(const std::filesystem::path& path) {
             return Error{"unsupported disc.json schema version"};
         }
         manifest.source_format = root.at("source_format").get<std::string>();
+        manifest.catalog = json_string(root, "catalog");
         manifest.total_data_sectors = root.at("total_data_sectors").get<std::uint32_t>();
         manifest.original_disc_sha256 = root.at("original_disc_sha256").get<std::string>();
         manifest.sector_mode = root.at("sector_mode").get<std::uint8_t>();
@@ -450,6 +453,7 @@ Result<DiscManifest> load_manifest(const std::filesystem::path& path) {
             track.pregap_command = json_string(json, "pregap_command");
             track.postgap_command = json_string(json, "postgap_command");
             track.flags = json_string(json, "flags");
+            track.isrc = json_string(json, "isrc");
             if (json.contains("extra_indexes") && json.at("extra_indexes").is_array()) {
                 for (const auto& item : json.at("extra_indexes")) {
                     ManifestIndex extra;

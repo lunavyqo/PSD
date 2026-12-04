@@ -37,12 +37,14 @@ struct CueTrack {
     std::string pregap_command;
     std::string postgap_command;
     std::string flags;
+    std::string isrc;
     std::vector<CueIndex> extra_indexes;
     std::uint64_t byte_offset = 0;
     std::uint64_t byte_length = 0;
 };
 
 struct CueSheet {
+    std::string catalog;
     std::vector<CueFile> files;
     std::vector<CueTrack> tracks;
 };

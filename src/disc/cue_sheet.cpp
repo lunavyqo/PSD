@@ -110,8 +110,19 @@ Result<CueSheet> parse_cue_text(std::string_view text, const std::filesystem::pa
         const auto command = upper_copy(space == std::string::npos ? body : body.substr(0, space));
         const auto rest = space == std::string::npos ? std::string_view{} : std::string_view(body).substr(space);
         const auto argument = trim(rest);
-        if (command == "REM" || command == "CATALOG" || command == "CDTEXTFILE" || command == "PERFORMER" ||
-            command == "SONGWRITER" || command == "TITLE" || command == "ISRC") {
+        if (command == "REM" || command == "CDTEXTFILE" || command == "PERFORMER" || command == "SONGWRITER" ||
+            command == "TITLE") {
+            continue;
+        }
+        if (command == "CATALOG") {
+            sheet.catalog = argument;
+            continue;
+        }
+        if (command == "ISRC") {
+            if (current_track < 0) {
+                return Error{"ISRC appears before TRACK"};
+            }
+            sheet.tracks[static_cast<std::size_t>(current_track)].isrc = argument;
             continue;
         }
         if (command == "FLAGS") {
@@ -312,6 +323,9 @@ Result<CueSheet> load_cue_sheet(const std::filesystem::path& path) {
 
 Result<void> write_cue_sheet(const CueSheet& sheet, const std::filesystem::path& path) {
     std::ostringstream out;
+    if (!sheet.catalog.empty()) {
+        out << "CATALOG " << sheet.catalog << '\n';
+    }
     int current_file = -1;
     for (const auto& track : sheet.tracks) {
         if (track.file_index != current_file) {
@@ -325,6 +339,9 @@ Result<void> write_cue_sheet(const CueSheet& sheet, const std::filesystem::path&
         out << "  TRACK " << (track.number < 10 ? "0" : "") << track.number << ' ' << track.type << '\n';
         if (!track.flags.empty()) {
             out << "    FLAGS " << track.flags << '\n';
+        }
+        if (!track.isrc.empty()) {
+            out << "    ISRC " << track.isrc << '\n';
         }
         if (!track.pregap_command.empty()) {
             out << "    PREGAP " << track.pregap_command << '\n';

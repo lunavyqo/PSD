@@ -917,6 +917,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
     }
 
     CueSheet sheet;
+    sheet.catalog = manifest.catalog;
     for (const auto& bin : bins) {
         CueFile file;
         file.path = bin.path;
@@ -933,6 +934,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         cue.pregap_command = track.pregap_command;
         cue.postgap_command = track.postgap_command;
         cue.flags = track.flags;
+        cue.isrc = track.isrc;
         for (const auto& extra : track.extra_indexes) {
             CueIndex index;
             index.number = static_cast<int>(extra.number);

@@ -223,6 +223,102 @@ TEST_CASE("moving a playback index is not a match") {
     CHECK(report.diffs.front().region == "cue");
 }
 
+TEST_CASE("equivalent cue text and a split file describe the same disc") {
+    const auto dir = psd::test::make_temp_dir("cue_equiv");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto text_bytes = psd::test::must(psd::read_binary_file(disc.cue_path));
+    std::string text(text_bytes.begin(), text_bytes.end());
+    std::string formatted;
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        if (index + 3 < text.size() && text[index] == ' ' && text[index + 1] == '0' && text[index + 2] == '0' && text[index + 3] == ':') {
+            formatted.push_back(' ');
+            formatted.push_back('0');
+            formatted.push_back(':');
+            index += 3;
+            continue;
+        }
+        formatted.push_back(text[index]);
+    }
+    const auto formatted_cue = disc.cue_path.parent_path() / "formatted.cue";
+    psd::test::must(psd::write_binary_file(formatted_cue, std::vector<std::uint8_t>(formatted.begin(), formatted.end())));
+    const auto format_report = psd::test::must(psd::verify_discs(disc.cue_path, formatted_cue, 4));
+    CHECK(format_report.match);
+    CHECK(format_report.differing_sectors == 0);
+    CHECK(format_report.differing_bytes == 0);
+    CHECK(format_report.sha256_original == format_report.sha256_rebuilt);
+
+    const auto image = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto data_bytes = static_cast<std::size_t>(disc.data_sectors) * psd::kRawSectorSize;
+    const auto split = dir / "split";
+    std::filesystem::create_directories(split);
+    psd::test::must(psd::write_binary_file(split / "data.bin", std::vector<std::uint8_t>(image.begin(), image.begin() + static_cast<std::ptrdiff_t>(data_bytes))));
+    psd::test::must(psd::write_binary_file(split / "audio.bin", std::vector<std::uint8_t>(image.begin() + static_cast<std::ptrdiff_t>(data_bytes), image.end())));
+    const std::string split_text = "FILE \"data.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+                                   "FILE \"audio.bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 00 00:00:00\n    INDEX 01 " +
+                                   msf(disc.audio_pregap_sectors) + "\n";
+    psd::test::must(psd::write_binary_file(split / "split.cue", std::vector<std::uint8_t>(split_text.begin(), split_text.end())));
+    const auto split_report = psd::test::must(psd::verify_discs(disc.cue_path, split / "split.cue", 4));
+    CHECK(split_report.match);
+    CHECK(split_report.differing_bytes == 0);
+    CHECK(split_report.sha256_original == split_report.sha256_rebuilt);
+
+    auto coded = text;
+    const auto index = coded.find("INDEX 01");
+    REQUIRE(index != std::string::npos);
+    coded.insert(index, "ISRC USABC2600001\n    ");
+    const auto coded_cue = disc.cue_path.parent_path() / "isrc.cue";
+    psd::test::must(psd::write_binary_file(coded_cue, std::vector<std::uint8_t>(coded.begin(), coded.end())));
+    const auto isrc_report = psd::test::must(psd::verify_discs(disc.cue_path, coded_cue, 4));
+    CHECK_FALSE(isrc_report.match);
+    CHECK(isrc_report.differing_bytes == 0);
+    CHECK(isrc_report.sha256_original == isrc_report.sha256_rebuilt);
+    REQUIRE_FALSE(isrc_report.diffs.empty());
+    CHECK(isrc_report.diffs.front().region == "cue");
+
+    const auto out = dir / "isrc-out";
+    psd::test::must(psd::extract_disc(coded_cue, out, {}));
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "isrc-rebuilt"));
+    const auto round = psd::test::must(psd::verify_discs(coded_cue, rebuilt, 4));
+    CHECK(round.match);
+    const auto rebuilt_cue = psd::test::must(psd::read_binary_file(rebuilt));
+    const std::string rebuilt_text(rebuilt_cue.begin(), rebuilt_cue.end());
+    CHECK(rebuilt_text.find("ISRC USABC2600001") != std::string::npos);
+}
+
+TEST_CASE("a one byte file prefix names that byte") {
+    const auto dir = psd::test::make_temp_dir("prefix_byte");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto original = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto lead_sectors = 150U;
+    std::vector<std::uint8_t> prefixed(static_cast<std::size_t>(lead_sectors) * psd::kRawSectorSize, static_cast<std::uint8_t>('O'));
+    prefixed.insert(prefixed.end(), original.begin(), original.end());
+    auto changed = prefixed;
+    changed[0] = static_cast<std::uint8_t>('N');
+    psd::test::must(psd::write_binary_file(dir / "left.bin", prefixed));
+    psd::test::must(psd::write_binary_file(dir / "right.bin", changed));
+    const auto data_at = msf(lead_sectors);
+    const auto audio_index = msf(disc.data_sectors + lead_sectors);
+    const auto audio_body = msf(disc.data_sectors + lead_sectors + disc.audio_pregap_sectors);
+    const std::string left_text = "FILE \"left.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 " + data_at +
+                                  "\n  TRACK 02 AUDIO\n    INDEX 00 " + audio_index + "\n    INDEX 01 " + audio_body + "\n";
+    std::string right_text = left_text;
+    const auto name = right_text.find("left.bin");
+    REQUIRE(name != std::string::npos);
+    right_text.replace(name, std::string("left.bin").size(), "right.bin");
+    psd::test::must(psd::write_binary_file(dir / "left.cue", std::vector<std::uint8_t>(left_text.begin(), left_text.end())));
+    psd::test::must(psd::write_binary_file(dir / "right.cue", std::vector<std::uint8_t>(right_text.begin(), right_text.end())));
+    const auto report = psd::test::must(psd::verify_discs(dir / "left.cue", dir / "right.cue", 4));
+    CHECK_FALSE(report.match);
+    CHECK(report.differing_sectors == 1);
+    CHECK(report.differing_bytes == 1);
+    CHECK(report.sha256_original != report.sha256_rebuilt);
+    REQUIRE_FALSE(report.diffs.empty());
+    CHECK(report.diffs.front().region == "file_prefix");
+    CHECK(report.diffs.front().byte_offset == 0);
+    CHECK(report.diffs.front().expected == static_cast<std::uint8_t>('O'));
+    CHECK(report.diffs.front().actual == static_cast<std::uint8_t>('N'));
+}
+
 TEST_CASE("an empty extent list does not wipe a rebuilt executable") {
     const auto dir = psd::test::make_temp_dir("empty_extent");
     const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));

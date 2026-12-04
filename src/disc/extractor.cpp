@@ -330,6 +330,7 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
     }
     PSD_TRY_ASSIGN(data_hash, disc.hash_data_track());
     manifest.original_disc_sha256 = data_hash;
+    manifest.catalog = disc.catalog();
 
     for (const auto& track : disc.tracks()) {
         ManifestTrack out;
@@ -341,6 +342,7 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
         out.pregap_command = track.cue.pregap_command;
         out.postgap_command = track.cue.postgap_command;
         out.flags = track.cue.flags;
+        out.isrc = track.cue.isrc;
         for (const auto& extra : track.cue.extra_indexes) {
             ManifestIndex index;
             index.number = static_cast<std::uint32_t>(extra.number);

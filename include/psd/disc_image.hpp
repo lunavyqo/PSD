@@ -46,6 +46,7 @@ public:
     [[nodiscard]] DiscKind kind() const noexcept { return kind_; }
     [[nodiscard]] std::uint32_t data_track_sector_count() const noexcept { return data_sectors_; }
     [[nodiscard]] const std::vector<DiscTrack>& tracks() const noexcept { return tracks_; }
+    [[nodiscard]] const std::string& catalog() const noexcept { return catalog_; }
     [[nodiscard]] const std::filesystem::path& source_path() const noexcept { return source_; }
     [[nodiscard]] std::string source_format() const;
 
@@ -77,6 +78,7 @@ private:
                                                std::span<std::uint8_t> out) const;
 
     std::filesystem::path source_;
+    std::string catalog_;
     DiscKind kind_ = DiscKind::Iso2048;
     bool raw_2352_ = false;
     std::uint32_t data_sectors_ = 0;

@@ -118,6 +118,7 @@ Result<DiscImage> DiscImage::open(const std::filesystem::path& path) {
     image.source_ = path;
     if (extension == ".cue") {
         PSD_TRY_ASSIGN(sheet, load_cue_sheet(path));
+        image.catalog_ = sheet.catalog;
         image.kind_ = DiscKind::CueBin2352;
         image.files_.reserve(sheet.files.size());
         for (const auto& file : sheet.files) {

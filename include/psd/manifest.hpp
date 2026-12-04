@@ -50,6 +50,7 @@ struct ManifestTrack {
     std::string pregap_command;
     std::string postgap_command;
     std::string flags;
+    std::string isrc;
     std::vector<ManifestIndex> extra_indexes;
     std::uint64_t file_lead_bytes = 0;
     std::string file_lead_file;
@@ -197,6 +198,7 @@ struct ManifestGap {
 struct DiscManifest {
     int schema_version = 1;
     std::string source_format;
+    std::string catalog;
     std::uint32_t total_data_sectors = 0;
     std::string original_disc_sha256;
     std::uint8_t sector_mode = 2;
