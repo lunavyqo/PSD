@@ -11,6 +11,7 @@
 #include <fstream>
 #include <set>
 #include <span>
+#include <string_view>
 
 namespace psd {
 namespace {
@@ -997,6 +998,44 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
     return manifest;
 }
 
+std::string identifier_version(std::string_view text) {
+    const auto semi = text.rfind(';');
+    if (semi == std::string_view::npos) {
+        return {};
+    }
+    std::string version(text.substr(semi));
+    const auto end = version.find_first_of(" \t\r\n");
+    if (end != std::string::npos) {
+        version.resize(end);
+    }
+    return version;
+}
+
+const ManifestFile* boot_file(const DiscManifest& manifest) {
+    if (manifest.boot.boot_path.empty()) {
+        return nullptr;
+    }
+    const auto wanted = identifier_version(manifest.boot.boot_raw);
+    const ManifestFile* fallback = nullptr;
+    for (const auto& file : manifest.files) {
+        if (!iequals(file.iso_path, manifest.boot.boot_path)) {
+            continue;
+        }
+        const auto have = identifier_version(file.raw_identifier);
+        if (!wanted.empty()) {
+            if (iequals(have, wanted)) {
+                return &file;
+            }
+        } else if (have.empty() || iequals(have, ";1")) {
+            return &file;
+        }
+        if (fallback == nullptr) {
+            fallback = &file;
+        }
+    }
+    return wanted.empty() ? fallback : nullptr;
+}
+
 }  // namespace
 
 Result<DiscSummary> inspect_disc(const std::filesystem::path& input, bool verify_ecc) {
@@ -1032,20 +1071,14 @@ Result<DiscSummary> inspect_disc(const std::filesystem::path& input, bool verify
             }
         }
     }
-    if (!manifest.boot.boot_path.empty()) {
-        for (const auto& file : manifest.files) {
-            if (!iequals(file.iso_path, manifest.boot.boot_path)) {
-                continue;
-            }
-            PSD_TRY_ASSIGN(bytes, read_logical_payload(disc, file));
-            auto parsed = parse_psx_exe_header(bytes);
-            if (parsed) {
-                manifest.boot.has_exe = true;
-                manifest.boot.exe = std::move(parsed.value());
-                manifest.boot.exe_sha256 = sha256_bytes(bytes);
-                manifest.boot.exe_iso_path = file.iso_path;
-            }
-            break;
+    if (const auto* file = boot_file(manifest)) {
+        PSD_TRY_ASSIGN(bytes, read_logical_payload(disc, *file));
+        auto parsed = parse_psx_exe_header(bytes);
+        if (parsed) {
+            manifest.boot.has_exe = true;
+            manifest.boot.exe = std::move(parsed.value());
+            manifest.boot.exe_sha256 = sha256_bytes(bytes);
+            manifest.boot.exe_iso_path = file->iso_path;
         }
     }
     return summary_from(manifest, scan);
@@ -1105,31 +1138,25 @@ Result<DiscSummary> extract_disc(const std::filesystem::path& input,
             }
         }
     }
-    if (!manifest.boot.boot_path.empty()) {
-        for (const auto& file : manifest.files) {
-            if (!iequals(file.iso_path, manifest.boot.boot_path)) {
-                continue;
-            }
-            const auto host = file.alias_of.empty() ? file.host_path : file.alias_of;
-            PSD_TRY_ASSIGN(bytes, read_logical_payload(disc, file));
-            auto parsed = parse_psx_exe_header(bytes);
-            if (parsed) {
-                manifest.boot.has_exe = true;
-                manifest.boot.exe = std::move(parsed.value());
-                manifest.boot.exe_sha256 = sha256_bytes(bytes);
-                manifest.boot.exe_iso_path = file.iso_path;
-                if (options.emit_splat) {
-                    std::string splat_target(host);
-                    if (file.extraction_mode == "raw_2352") {
-                        splat_target = "meta/boot.exe";
-                        PSD_TRY(write_binary_file(output / splat_target, bytes));
-                    }
-                    const auto yaml = format_splat_starter_yaml(manifest.boot.exe, splat_target, manifest.boot.exe_sha256);
-                    std::vector<std::uint8_t> yaml_bytes(yaml.begin(), yaml.end());
-                    PSD_TRY(write_binary_file(output / "splat.yaml", yaml_bytes));
+    if (const auto* file = boot_file(manifest)) {
+        const auto host = file->alias_of.empty() ? file->host_path : file->alias_of;
+        PSD_TRY_ASSIGN(bytes, read_logical_payload(disc, *file));
+        auto parsed = parse_psx_exe_header(bytes);
+        if (parsed) {
+            manifest.boot.has_exe = true;
+            manifest.boot.exe = std::move(parsed.value());
+            manifest.boot.exe_sha256 = sha256_bytes(bytes);
+            manifest.boot.exe_iso_path = file->iso_path;
+            if (options.emit_splat) {
+                std::string splat_target(host);
+                if (file->extraction_mode == "raw_2352") {
+                    splat_target = "meta/boot.exe";
+                    PSD_TRY(write_binary_file(output / splat_target, bytes));
                 }
+                const auto yaml = format_splat_starter_yaml(manifest.boot.exe, splat_target, manifest.boot.exe_sha256);
+                std::vector<std::uint8_t> yaml_bytes(yaml.begin(), yaml.end());
+                PSD_TRY(write_binary_file(output / "splat.yaml", yaml_bytes));
             }
-            break;
         }
     }
     PSD_TRY(save_manifest(manifest, output / "disc.json"));

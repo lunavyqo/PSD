@@ -354,3 +354,67 @@ TEST_CASE("a raw bin is labeled from its mode byte and a fractional schema is re
     const auto rejected = psd::load_manifest(out / "disc.json");
     CHECK_FALSE(rejected.ok());
 }
+
+TEST_CASE("the boot file is the version named by system cnf") {
+    const auto dir = psd::test::make_temp_dir("boot_version");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    const auto root = static_cast<std::size_t>(20) * 2048U;
+    std::size_t record = root;
+    const std::string name = "SLUS_009.99;1";
+    while (record < root + 2048U && iso[record] != 0) {
+        const auto length = iso[record + 32];
+        if (std::string(iso.begin() + static_cast<std::ptrdiff_t>(record + 33),
+                        iso.begin() + static_cast<std::ptrdiff_t>(record + 33 + length)) == name) {
+            break;
+        }
+        record += iso[record];
+    }
+    REQUIRE(record + iso[record] <= root + 2048U);
+    const auto size = iso[record];
+    REQUIRE(size >= 34);
+    for (std::size_t index = root + 2048U - size; index < root + 2048U; ++index) {
+        REQUIRE(iso[index] == 0);
+    }
+    iso.insert(iso.begin() + static_cast<std::ptrdiff_t>(record + size), iso.begin() + static_cast<std::ptrdiff_t>(record),
+               iso.begin() + static_cast<std::ptrdiff_t>(record + size));
+    iso.erase(iso.begin() + static_cast<std::ptrdiff_t>(root + 2048U),
+              iso.begin() + static_cast<std::ptrdiff_t>(root + 2048U + size));
+    iso[record + 33 + std::string("SLUS_009.99;").size()] = static_cast<std::uint8_t>('2');
+    const auto extent = static_cast<std::uint32_t>(iso.size() / 2048U);
+    store_both(iso, record + 2, extent);
+    const auto kept = record + size;
+    const auto old_lba = static_cast<std::uint32_t>(iso[kept + 2]) | (static_cast<std::uint32_t>(iso[kept + 3]) << 8) |
+                         (static_cast<std::uint32_t>(iso[kept + 4]) << 16) | (static_cast<std::uint32_t>(iso[kept + 5]) << 24);
+    const auto data_length = static_cast<std::uint32_t>(iso[kept + 10]) | (static_cast<std::uint32_t>(iso[kept + 11]) << 8) |
+                             (static_cast<std::uint32_t>(iso[kept + 12]) << 16) | (static_cast<std::uint32_t>(iso[kept + 13]) << 24);
+    auto clone = std::vector<std::uint8_t>(iso.begin() + static_cast<std::ptrdiff_t>(old_lba) * 2048,
+                                           iso.begin() + static_cast<std::ptrdiff_t>(old_lba) * 2048 + data_length);
+    clone[0x10] = 0x00;
+    clone[0x11] = 0x01;
+    clone[0x12] = 0x01;
+    clone[0x13] = 0x80;
+    const auto padded = ((clone.size() + 2047U) / 2048U) * 2048U;
+    clone.resize(padded);
+    iso.insert(iso.end(), clone.begin(), clone.end());
+    store_both(iso, 16U * 2048U + 80U, static_cast<std::uint32_t>(iso.size() / 2048U));
+    const auto patched = dir / "versions.iso";
+    psd::test::must(psd::write_binary_file(patched, iso));
+    const auto summary = psd::test::must(psd::inspect_disc(patched, false));
+    CHECK(summary.exe.initial_pc == 0x80012340U);
+
+    psd::ExtractOptions options;
+    options.emit_splat = true;
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(patched, out, options));
+    const auto yaml = psd::test::must(psd::read_binary_file(out / "splat.yaml"));
+    const std::string text(yaml.begin(), yaml.end());
+    const auto target = text.find("target_path:");
+    REQUIRE(target != std::string::npos);
+    const auto line_end = text.find('\n', target);
+    const auto line = text.substr(target, line_end - target);
+    CHECK(line.find("SLUS_009.99;1") != std::string::npos);
+    const auto host = psd::test::must(psd::read_binary_file(out / "files" / "SLUS_009.99;1"));
+    CHECK(host[0x10] == 0x40);
+    CHECK(host[0x13] == 0x80);
+}
