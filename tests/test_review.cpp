@@ -737,3 +737,102 @@ TEST_CASE("cue flags match by token rather than source order") {
     CHECK(redundant.match);
     CHECK(redundant.differing_bytes == 0);
 }
+
+std::vector<std::uint8_t> audio_sectors(std::uint32_t count, std::uint8_t first) {
+    std::vector<std::uint8_t> audio(static_cast<std::size_t>(count) * psd::kRawSectorSize);
+    for (std::uint32_t sector = 0; sector < count; ++sector) {
+        const auto fill = static_cast<std::uint8_t>(first + sector);
+        const auto at = static_cast<std::ptrdiff_t>(static_cast<std::size_t>(sector) * psd::kRawSectorSize);
+        std::fill(audio.begin() + at, audio.begin() + at + static_cast<std::ptrdiff_t>(psd::kRawSectorSize), fill);
+    }
+    return audio;
+}
+
+void retarget_music(std::vector<std::uint8_t>& image, std::uint32_t lba) {
+    const auto record = find_record(image, "MUSIC.XA;1");
+    const auto directory_lba = static_cast<std::uint32_t>(record / psd::kRawSectorSize);
+    store_both(image, record + 2, lba);
+    store_both(image, record + 10, psd::kRawSectorSize);
+    const std::string name = "TRACK.DA;1";
+    std::memcpy(image.data() + record + 33, name.data(), name.size());
+    image[record + 48] = 0x45;
+    image[record + 49] = 0x55;
+    refresh_mode2(image, directory_lba);
+}
+
+TEST_CASE("a data-track postgap is not stored in the following audio file") {
+    const auto dir = psd::test::make_temp_dir("data_postgap");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto image = psd::test::must(psd::read_binary_file(disc.bin_path));
+    retarget_music(image, disc.data_sectors + 5);
+    const auto layout = dir / "layout";
+    std::filesystem::create_directories(layout);
+    const auto data_bytes = static_cast<std::size_t>(disc.data_sectors) * psd::kRawSectorSize;
+    psd::test::must(psd::write_binary_file(
+        layout / "data.bin", std::vector<std::uint8_t>(image.begin(), image.begin() + static_cast<std::ptrdiff_t>(data_bytes))));
+    psd::test::must(psd::write_binary_file(layout / "audio.bin", audio_sectors(20, 0x40)));
+    const std::string cue =
+        "FILE \"data.bin\" BINARY\n"
+        "  TRACK 01 MODE2/2352\n"
+        "    INDEX 01 00:00:00\n"
+        "    POSTGAP 00:00:05\n"
+        "FILE \"audio.bin\" BINARY\n"
+        "  TRACK 02 AUDIO\n"
+        "    INDEX 01 00:00:00\n";
+    psd::test::must(psd::write_binary_file(layout / "disc.cue", std::vector<std::uint8_t>(cue.begin(), cue.end())));
+    psd::test::must(psd::extract_disc(layout / "disc.cue", dir / "out", {}));
+    const auto file = psd::test::must(psd::read_binary_file(dir / "out" / "files" / "TRACK.DA"));
+    REQUIRE(file.size() == psd::kRawSectorSize);
+    CHECK(file[0] == 0x40);
+    const auto manifest = psd::test::must(psd::load_manifest(dir / "out" / "disc.json"));
+    bool found = false;
+    for (const auto& entry : manifest.files) {
+        if (entry.iso_path.find("TRACK.DA") != std::string::npos) {
+            CHECK(entry.span_offset == 0);
+            found = true;
+        }
+    }
+    CHECK(found);
+    const auto rebuilt = psd::test::must(psd::build_disc(dir / "out" / "disc.json", dir / "rebuilt"));
+    const auto report = psd::test::must(psd::verify_discs(layout / "disc.cue", rebuilt, 4));
+    CHECK(report.match);
+}
+
+TEST_CASE("audio listed before the data track does not steal a later file") {
+    const auto dir = psd::test::make_temp_dir("leading_audio");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto image = psd::test::must(psd::read_binary_file(disc.bin_path));
+    retarget_music(image, disc.data_sectors + 5);
+    const auto layout = dir / "layout";
+    std::filesystem::create_directories(layout);
+    const auto data_bytes = static_cast<std::size_t>(disc.data_sectors) * psd::kRawSectorSize;
+    psd::test::must(psd::write_binary_file(
+        layout / "data.bin", std::vector<std::uint8_t>(image.begin(), image.begin() + static_cast<std::ptrdiff_t>(data_bytes))));
+    psd::test::must(psd::write_binary_file(layout / "lead.bin", audio_sectors(7, 0x99)));
+    psd::test::must(psd::write_binary_file(layout / "audio.bin", audio_sectors(20, 0x40)));
+    const std::string cue =
+        "FILE \"lead.bin\" BINARY\n"
+        "  TRACK 01 AUDIO\n"
+        "    INDEX 01 00:00:00\n"
+        "FILE \"data.bin\" BINARY\n"
+        "  TRACK 02 MODE2/2352\n"
+        "    INDEX 01 00:00:00\n"
+        "FILE \"audio.bin\" BINARY\n"
+        "  TRACK 03 AUDIO\n"
+        "    PREGAP 00:00:05\n"
+        "    INDEX 01 00:00:00\n";
+    psd::test::must(psd::write_binary_file(layout / "disc.cue", std::vector<std::uint8_t>(cue.begin(), cue.end())));
+    psd::test::must(psd::extract_disc(layout / "disc.cue", dir / "out", {}));
+    const auto file = psd::test::must(psd::read_binary_file(dir / "out" / "files" / "TRACK.DA"));
+    REQUIRE(file.size() == psd::kRawSectorSize);
+    CHECK(file[0] == 0x40);
+    const auto manifest = psd::test::must(psd::load_manifest(dir / "out" / "disc.json"));
+    bool found = false;
+    for (const auto& entry : manifest.files) {
+        if (entry.iso_path.find("TRACK.DA") != std::string::npos) {
+            CHECK(entry.span_track == 3);
+            found = true;
+        }
+    }
+    CHECK(found);
+}

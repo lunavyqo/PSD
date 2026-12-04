@@ -325,10 +325,8 @@ Result<void> DiscImage::read_backing_bytes(std::uint32_t track_number,
 
 Result<LocatedSpan> DiscImage::locate_span(std::uint32_t lba, std::uint32_t byte_length) const {
     std::uint64_t cursor = data_sectors_;
+    bool saw_data = false;
     for (const auto& track : tracks_) {
-        if (track.data_track) {
-            continue;
-        }
         std::uint32_t generated = 0;
         if (!track.cue.pregap_command.empty()) {
             PSD_TRY_ASSIGN(parsed, cue_msf_to_sectors(track.cue.pregap_command));
@@ -338,6 +336,14 @@ Result<LocatedSpan> DiscImage::locate_span(std::uint32_t lba, std::uint32_t byte
         if (!track.cue.postgap_command.empty()) {
             PSD_TRY_ASSIGN(parsed_post, cue_msf_to_sectors(track.cue.postgap_command));
             post = parsed_post;
+        }
+        if (!saw_data) {
+            if (!track.data_track) {
+                continue;
+            }
+            saw_data = true;
+            cursor += post;
+            continue;
         }
         const auto stored_start = cursor + generated;
         const auto stored_end = stored_start + track.cue.sector_count;
