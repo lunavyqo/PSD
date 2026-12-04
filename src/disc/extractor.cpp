@@ -1,6 +1,7 @@
 #include "psd/extractor.hpp"
 
 #include "psd/iso9660.hpp"
+#include "psd/psx_exe.hpp"
 #include "psd/sha256.hpp"
 #include "psd/util.hpp"
 
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <span>
 #include <string_view>
@@ -545,17 +547,34 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                 }
                 return text;
             };
-            PSD_TRY_ASSIGN(host_path, sanitize_iso_path(iso_path));
-            if (!used_hosts.insert(fold(host_path)).second) {
-                const auto version = primary.file_identifier.find(';');
-                if (version == std::string::npos) {
-                    return Error{"two files sanitize to the same host path " + host_path};
+            const auto version_at = primary.file_identifier.rfind(';');
+            const auto version = version_at == std::string::npos ? std::string{} : primary.file_identifier.substr(version_at);
+            const bool associated = (primary.flags & 0x04U) != 0U;
+            std::vector<std::string> suffixes{std::string{}};
+            if (!version.empty()) {
+                suffixes.push_back(version);
+            }
+            if (associated) {
+                suffixes.emplace_back(".associated");
+                if (!version.empty()) {
+                    suffixes.push_back(version + ".associated");
                 }
-                PSD_TRY_ASSIGN(versioned_host, sanitize_iso_path(iso_path + primary.file_identifier.substr(version)));
-                host_path = versioned_host;
-                if (!used_hosts.insert(fold(host_path)).second) {
-                    return Error{"two files sanitize to the same host path " + host_path};
+            }
+            for (int extra = 2; extra < 100; ++extra) {
+                suffixes.push_back(version + "." + std::to_string(extra));
+            }
+            std::string host_path;
+            bool reserved = false;
+            for (const auto& suffix : suffixes) {
+                PSD_TRY_ASSIGN(candidate, sanitize_iso_path(iso_path + suffix));
+                if (used_hosts.insert(fold(candidate)).second) {
+                    host_path = std::move(candidate);
+                    reserved = true;
+                    break;
                 }
+            }
+            if (!reserved) {
+                return Error{"two files sanitize to the same host path " + iso_path};
             }
             ManifestFile file;
             file.iso_path = iso_path;
@@ -1025,6 +1044,9 @@ const ManifestFile* boot_file(const DiscManifest& manifest) {
         if (!iequals(file.iso_path, manifest.boot.boot_path)) {
             continue;
         }
+        if ((file.flags & 0x04U) != 0U) {
+            continue;
+        }
         const auto have = identifier_version(file.raw_identifier);
         if (!wanted.empty()) {
             if (iequals(have, wanted)) {
@@ -1040,34 +1062,164 @@ const ManifestFile* boot_file(const DiscManifest& manifest) {
     return wanted.empty() ? fallback : nullptr;
 }
 
-Result<void> preflight_system_cnf(const DiscImage& disc, const IsoVolume& volume) {
+Result<std::vector<std::uint8_t>> read_record_payload(const DiscImage& disc, const IsoDirectoryRecord& record) {
+    const auto start = record.extent_lba + record.ext_attr_length;
+    if (start < record.extent_lba) {
+        return Error{"SYSTEM.CNF has an extended attribute length that overflows"};
+    }
+    std::vector<std::uint8_t> bytes;
+    auto remaining = record.data_length;
+    const auto logical = remaining == 0U ? 0U : div_ceil_u32(remaining, 2048U);
+    for (std::uint32_t index = 0; index < logical; ++index) {
+        std::array<std::uint8_t, kUserDataForm1Size> user{};
+        const auto lba = interleaved_lba(start, index, record.file_unit_size, record.interleave_gap);
+        PSD_TRY(disc.read_user_data_2048(lba, user));
+        const auto count = std::min<std::uint32_t>(remaining, static_cast<std::uint32_t>(user.size()));
+        bytes.insert(bytes.end(), user.begin(), user.begin() + static_cast<std::ptrdiff_t>(count));
+        remaining -= count;
+    }
+    return bytes;
+}
+
+Result<std::optional<SystemCnf>> preflight_system_cnf(const DiscImage& disc, const IsoVolume& volume) {
+    struct Candidate {
+        std::vector<const IsoDirectoryRecord*> extents;
+        std::string version;
+    };
+    std::vector<Candidate> candidates;
     for (const auto& directory : volume.directories) {
-        for (const auto& record : directory.records) {
-            if (record.is_directory() || !iequals(record.normalized_name(), "SYSTEM.CNF")) {
+        if (!directory.path.empty()) {
+            continue;
+        }
+        for (std::size_t index = 0; index < directory.records.size(); ++index) {
+            const auto& record = directory.records[index];
+            if (record.is_directory() || (record.flags & 0x04U) != 0U || !iequals(record.normalized_name(), "SYSTEM.CNF")) {
                 continue;
             }
-            const auto start = record.extent_lba + record.ext_attr_length;
-            if (start < record.extent_lba) {
-                return Error{"SYSTEM.CNF has an extended attribute length that overflows"};
+            Candidate candidate;
+            candidate.version = identifier_version(record.file_identifier);
+            candidate.extents.push_back(&record);
+            while ((candidate.extents.back()->flags & 0x80U) != 0U) {
+                ++index;
+                if (index >= directory.records.size()) {
+                    return Error{"multi-extent file SYSTEM.CNF is missing its final record"};
+                }
+                candidate.extents.push_back(&directory.records[index]);
             }
-            std::vector<std::uint8_t> bytes;
-            auto remaining = record.data_length;
-            const auto logical = remaining == 0U ? 0U : div_ceil_u32(remaining, 2048U);
-            for (std::uint32_t index = 0; index < logical; ++index) {
-                std::array<std::uint8_t, kUserDataForm1Size> user{};
-                const auto lba = interleaved_lba(start, index, record.file_unit_size, record.interleave_gap);
-                PSD_TRY(disc.read_user_data_2048(lba, user));
-                const auto count = std::min<std::uint32_t>(remaining, static_cast<std::uint32_t>(user.size()));
-                bytes.insert(bytes.end(), user.begin(), user.begin() + static_cast<std::ptrdiff_t>(count));
-                remaining -= count;
+            candidates.push_back(std::move(candidate));
+        }
+    }
+    const Candidate* chosen = nullptr;
+    for (const auto& candidate : candidates) {
+        if (candidate.version.empty() || iequals(candidate.version, ";1")) {
+            chosen = &candidate;
+            break;
+        }
+        if (chosen == nullptr) {
+            chosen = &candidate;
+        }
+    }
+    if (chosen == nullptr) {
+        return std::optional<SystemCnf>{};
+    }
+    std::vector<std::uint8_t> bytes;
+    for (const auto* extent : chosen->extents) {
+        PSD_TRY_ASSIGN(payload, read_record_payload(disc, *extent));
+        bytes.insert(bytes.end(), payload.begin(), payload.end());
+    }
+    const std::string text(bytes.begin(), bytes.end());
+    PSD_TRY_ASSIGN(cnf, parse_system_cnf(text));
+    return std::optional<SystemCnf>{std::move(cnf)};
+}
+
+void apply_boot_config(DiscManifest& manifest, const SystemCnf& config) {
+    manifest.boot.boot_raw = config.boot_raw;
+    manifest.boot.boot_path = config.boot_path;
+    manifest.boot.tcb = config.tcb;
+    manifest.boot.event = config.event;
+    manifest.boot.stack = config.stack;
+    manifest.boot.extra = config.extra;
+}
+
+struct DeletePath {
+    std::filesystem::path path;
+    ~DeletePath() {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+    }
+};
+
+void remember_output(std::vector<std::string>& paths, const std::string& relative) {
+    if (!relative.empty()) {
+        paths.push_back(relative);
+    }
+}
+
+Result<void> refuse_overwriting_inputs(const DiscImage& disc,
+                                       const DiscManifest& manifest,
+                                       const std::filesystem::path& output,
+                                       bool emit_splat) {
+    std::vector<std::string> relative;
+    remember_output(relative, manifest.system_area_file);
+    remember_output(relative, manifest.volume_descriptors_file);
+    remember_output(relative, manifest.volume_descriptors_raw_file);
+    remember_output(relative, manifest.l_path_table_file);
+    remember_output(relative, manifest.l_path_table_raw_file);
+    remember_output(relative, manifest.m_path_table_file);
+    remember_output(relative, manifest.m_path_table_raw_file);
+    for (const auto& directory : manifest.directories) {
+        remember_output(relative, directory.raw_file);
+        remember_output(relative, directory.verbatim_file);
+    }
+    for (const auto& file : manifest.files) {
+        if (file.alias_of.empty()) {
+            remember_output(relative, file.host_path);
+        }
+    }
+    for (const auto& gap : manifest.gaps) {
+        remember_output(relative, gap.file);
+    }
+    for (const auto& track : manifest.tracks) {
+        remember_output(relative, track.host_file);
+        remember_output(relative, track.pregap_file);
+        remember_output(relative, track.file_lead_file);
+    }
+    relative.emplace_back("disc.json");
+    if (emit_splat) {
+        relative.emplace_back("splat.yaml");
+        relative.emplace_back("meta/boot.exe");
+    }
+    for (const auto& name : relative) {
+        const auto destination = output / name;
+        std::error_code error;
+        if (!std::filesystem::exists(destination, error) || error) {
+            continue;
+        }
+        auto clashes = [&](const std::filesystem::path& input) {
+            std::error_code equivalent_error;
+            return !input.empty() && std::filesystem::equivalent(destination, input, equivalent_error) && !equivalent_error;
+        };
+        if (clashes(disc.source_path())) {
+            return Error{"refusing to overwrite input " + path_to_utf8(disc.source_path())};
+        }
+        for (const auto& input : disc.backing_paths()) {
+            if (clashes(input)) {
+                return Error{"refusing to overwrite input " + path_to_utf8(input)};
             }
-            const std::string text(bytes.begin(), bytes.end());
-            PSD_TRY_ASSIGN(cnf, parse_system_cnf(text));
-            (void)cnf;
-            return {};
         }
     }
     return {};
+}
+
+void use_psx_exe_fallback(DiscManifest& manifest) {
+    for (const auto& file : manifest.files) {
+        if ((file.flags & 0x04U) != 0U || !iequals(file.iso_path, "PSX.EXE")) {
+            continue;
+        }
+        manifest.boot.boot_path = file.iso_path;
+        manifest.boot.boot_raw.clear();
+        return;
+    }
 }
 
 }  // namespace
@@ -1080,30 +1232,12 @@ Result<DiscSummary> inspect_disc(const std::filesystem::path& input, bool verify
         scan = std::move(found);
     }
     PSD_TRY_ASSIGN(volume, parse_iso9660(disc));
+    PSD_TRY_ASSIGN(preflight, preflight_system_cnf(disc, volume));
     PSD_TRY_ASSIGN(manifest, build_manifest(disc, volume, nullptr));
-    for (const auto& file : manifest.files) {
-        if (!iequals(file.iso_path, "SYSTEM.CNF")) {
-            continue;
-        }
-        PSD_TRY_ASSIGN(bytes, read_logical_payload(disc, file));
-        const std::string text(bytes.begin(), bytes.end());
-        PSD_TRY_ASSIGN(cnf, parse_system_cnf(text));
-        manifest.boot.boot_raw = cnf.boot_raw;
-        manifest.boot.boot_path = cnf.boot_path;
-        manifest.boot.tcb = cnf.tcb;
-        manifest.boot.event = cnf.event;
-        manifest.boot.stack = cnf.stack;
-        manifest.boot.extra = cnf.extra;
-        break;
-    }
-    if (manifest.boot.boot_path.empty()) {
-        for (const auto& file : manifest.files) {
-            if (iequals(file.iso_path, "PSX.EXE")) {
-                manifest.boot.boot_path = file.iso_path;
-                manifest.boot.boot_raw = file.raw_identifier;
-                break;
-            }
-        }
+    if (preflight) {
+        apply_boot_config(manifest, *preflight);
+    } else {
+        use_psx_exe_fallback(manifest);
     }
     if (const auto* file = boot_file(manifest)) {
         PSD_TRY_ASSIGN(bytes, read_logical_payload(disc, *file));
@@ -1131,36 +1265,37 @@ Result<DiscSummary> extract_disc(const std::filesystem::path& input,
         }
     }
     PSD_TRY_ASSIGN(volume, parse_iso9660(disc));
-    PSD_TRY(preflight_system_cnf(disc, volume));
+    const auto manifest_path = output / "disc.json";
     std::error_code error;
+    if (std::filesystem::is_directory(manifest_path, error)) {
+        return Error{"refusing to replace directory " + manifest_path.string()};
+    }
+    PSD_TRY_ASSIGN(preflight, preflight_system_cnf(disc, volume));
+    PSD_TRY_ASSIGN(preview, build_manifest(disc, volume, nullptr));
+    PSD_TRY(refuse_overwriting_inputs(disc, preview, output, options.emit_splat));
     std::filesystem::create_directories(output, error);
     if (error) {
         return Error{"failed to create " + output.string()};
     }
-    PSD_TRY_ASSIGN(manifest, build_manifest(disc, volume, &output));
-    for (const auto& file : manifest.files) {
-        if (!iequals(file.iso_path, "SYSTEM.CNF")) {
-            continue;
-        }
-        PSD_TRY_ASSIGN(bytes, read_logical_payload(disc, file));
-        const std::string text(bytes.begin(), bytes.end());
-        PSD_TRY_ASSIGN(cnf, parse_system_cnf(text));
-        manifest.boot.boot_raw = cnf.boot_raw;
-        manifest.boot.boot_path = cnf.boot_path;
-        manifest.boot.tcb = cnf.tcb;
-        manifest.boot.event = cnf.event;
-        manifest.boot.stack = cnf.stack;
-        manifest.boot.extra = cnf.extra;
-        break;
+    DeletePath staged_manifest;
+    {
+        PSD_TRY_ASSIGN(staged, create_unused_file(manifest_path, ".psd-tmp", ".psd-tmp-"));
+        staged_manifest.path = std::move(staged);
     }
-    if (manifest.boot.boot_path.empty()) {
-        for (const auto& file : manifest.files) {
-            if (iequals(file.iso_path, "PSX.EXE")) {
-                manifest.boot.boot_path = file.iso_path;
-                manifest.boot.boot_raw = file.raw_identifier;
-                break;
-            }
-        }
+    std::optional<std::filesystem::path> backup;
+    if (std::filesystem::exists(manifest_path, error) && !error) {
+        PSD_TRY_ASSIGN(backup_name, find_unused_name(manifest_path, ".psd-newbak", ".psd-newbak-"));
+        backup = std::move(backup_name);
+    } else if (error) {
+        return Error{"failed to replace " + manifest_path.string()};
+    } else {
+        backup = std::filesystem::path{};
+    }
+    PSD_TRY_ASSIGN(manifest, build_manifest(disc, volume, &output));
+    if (preflight) {
+        apply_boot_config(manifest, *preflight);
+    } else {
+        use_psx_exe_fallback(manifest);
     }
     if (const auto* file = boot_file(manifest)) {
         const auto host = file->alias_of.empty() ? file->host_path : file->alias_of;
@@ -1183,7 +1318,7 @@ Result<DiscSummary> extract_disc(const std::filesystem::path& input,
             }
         }
     }
-    PSD_TRY(save_manifest(manifest, output / "disc.json"));
+    PSD_TRY(save_manifest(manifest, manifest_path, staged_manifest.path, backup));
     return summary_from(manifest, scan);
 }
 

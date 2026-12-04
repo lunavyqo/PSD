@@ -48,6 +48,14 @@ public:
     [[nodiscard]] const std::vector<DiscTrack>& tracks() const noexcept { return tracks_; }
     [[nodiscard]] const std::string& catalog() const noexcept { return catalog_; }
     [[nodiscard]] const std::filesystem::path& source_path() const noexcept { return source_; }
+    [[nodiscard]] std::vector<std::filesystem::path> backing_paths() const {
+        std::vector<std::filesystem::path> paths;
+        paths.reserve(files_.size());
+        for (const auto& file : files_) {
+            paths.push_back(file.path);
+        }
+        return paths;
+    }
     [[nodiscard]] std::string source_format() const;
 
     [[nodiscard]] Result<void> read_raw_sector(std::uint32_t lba, std::span<std::uint8_t, kRawSectorSize> out) const;

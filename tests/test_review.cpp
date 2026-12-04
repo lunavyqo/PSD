@@ -11,6 +11,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -56,6 +57,43 @@ std::size_t find_record(const std::vector<std::uint8_t>& bytes, const std::strin
         }
     }
     throw std::runtime_error("missing directory record " + name);
+}
+
+std::vector<std::vector<std::uint8_t>> directory_records(const std::vector<std::uint8_t>& iso, std::uint32_t lba) {
+    std::vector<std::vector<std::uint8_t>> records;
+    std::size_t at = static_cast<std::size_t>(lba) * 2048U;
+    const auto end = at + 2048U;
+    while (at < end && iso[at] != 0) {
+        records.emplace_back(iso.begin() + static_cast<std::ptrdiff_t>(at), iso.begin() + static_cast<std::ptrdiff_t>(at + iso[at]));
+        at += iso[at];
+    }
+    return records;
+}
+
+void write_records(std::vector<std::uint8_t>& iso, std::uint32_t lba, const std::vector<std::vector<std::uint8_t>>& records) {
+    std::vector<std::uint8_t> bytes;
+    for (const auto& record : records) {
+        bytes.insert(bytes.end(), record.begin(), record.end());
+    }
+    REQUIRE(bytes.size() <= 2048U);
+    const auto start = static_cast<std::size_t>(lba) * 2048U;
+    std::fill(iso.begin() + static_cast<std::ptrdiff_t>(start), iso.begin() + static_cast<std::ptrdiff_t>(start + 2048U), 0);
+    std::copy(bytes.begin(), bytes.end(), iso.begin() + static_cast<std::ptrdiff_t>(start));
+}
+
+std::vector<std::uint8_t> renamed_record(const std::vector<std::uint8_t>& record, const std::string& name) {
+    const auto name_length = record[32];
+    const auto pad = name_length % 2U == 0U ? 1U : 0U;
+    const auto system = record.begin() + static_cast<std::ptrdiff_t>(33U + name_length + pad);
+    std::vector<std::uint8_t> out(record.begin(), record.begin() + 33);
+    out.insert(out.end(), name.begin(), name.end());
+    if (name.size() % 2U == 0U) {
+        out.push_back(0);
+    }
+    out.insert(out.end(), system, record.end());
+    out[0] = static_cast<std::uint8_t>(out.size());
+    out[32] = static_cast<std::uint8_t>(name.size());
+    return out;
 }
 
 void refresh_mode2(std::vector<std::uint8_t>& image, std::uint32_t lba) {
@@ -705,37 +743,14 @@ TEST_CASE("the boot file is the version named by system cnf") {
     CHECK(host[0x13] == 0x80);
 }
 
-TEST_CASE("cue flags match by token rather than source order") {
-    const auto dir = psd::test::make_temp_dir("flag_order");
-    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
-    const auto cue_bytes = psd::test::must(psd::read_binary_file(disc.cue_path));
-    std::string text(cue_bytes.begin(), cue_bytes.end());
-    const auto track = text.find("TRACK 02");
-    REQUIRE(track != std::string::npos);
-    const auto line = text.find('\n', track);
-    REQUIRE(line != std::string::npos);
-    auto first = text;
-    first.insert(line + 1, "    FLAGS DCP PRE\n");
-    auto second = text;
-    second.insert(line + 1, "    FLAGS PRE DCP\n");
-    auto third = text;
-    third.insert(line + 1, "    FLAGS DCP\n");
-    const auto parent = disc.cue_path.parent_path();
-    psd::test::must(psd::write_binary_file(parent / "first.cue", std::vector<std::uint8_t>(first.begin(), first.end())));
-    psd::test::must(psd::write_binary_file(parent / "second.cue", std::vector<std::uint8_t>(second.begin(), second.end())));
-    psd::test::must(psd::write_binary_file(parent / "third.cue", std::vector<std::uint8_t>(third.begin(), third.end())));
-    const auto same = psd::test::must(psd::verify_discs(parent / "first.cue", parent / "second.cue", 4));
-    CHECK(same.match);
-    CHECK(same.differing_bytes == 0);
-    CHECK(same.sha256_original == same.sha256_rebuilt);
-    const auto different = psd::test::must(psd::verify_discs(parent / "first.cue", parent / "third.cue", 4));
-    CHECK_FALSE(different.match);
-    auto repeated = text;
-    repeated.insert(line + 1, "    FLAGS DCP DCP PRE\n");
-    psd::test::must(psd::write_binary_file(parent / "repeated.cue", std::vector<std::uint8_t>(repeated.begin(), repeated.end())));
-    const auto redundant = psd::test::must(psd::verify_discs(parent / "first.cue", parent / "repeated.cue", 4));
-    CHECK(redundant.match);
-    CHECK(redundant.differing_bytes == 0);
+std::uint32_t little_endian(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+    return static_cast<std::uint32_t>(bytes[offset]) | (static_cast<std::uint32_t>(bytes[offset + 1]) << 8) |
+           (static_cast<std::uint32_t>(bytes[offset + 2]) << 16) | (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
+}
+
+bool record_named(const std::vector<std::uint8_t>& record, const std::string& name) {
+    return record.size() >= 33U + name.size() && record[32] == name.size() &&
+           std::memcmp(record.data() + 33, name.data(), name.size()) == 0;
 }
 
 std::vector<std::uint8_t> audio_sectors(std::uint32_t count, std::uint8_t first) {
@@ -835,6 +850,273 @@ TEST_CASE("audio listed before the data track does not steal a later file") {
         }
     }
     CHECK(found);
+}
+
+TEST_CASE("cue flags match by token rather than source order") {
+    const auto dir = psd::test::make_temp_dir("flag_order");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto cue_bytes = psd::test::must(psd::read_binary_file(disc.cue_path));
+    std::string text(cue_bytes.begin(), cue_bytes.end());
+    const auto track = text.find("TRACK 02");
+    REQUIRE(track != std::string::npos);
+    const auto line = text.find('\n', track);
+    REQUIRE(line != std::string::npos);
+    auto first = text;
+    first.insert(line + 1, "    FLAGS DCP PRE\n");
+    auto second = text;
+    second.insert(line + 1, "    FLAGS PRE DCP\n");
+    auto third = text;
+    third.insert(line + 1, "    FLAGS DCP\n");
+    const auto parent = disc.cue_path.parent_path();
+    psd::test::must(psd::write_binary_file(parent / "first.cue", std::vector<std::uint8_t>(first.begin(), first.end())));
+    psd::test::must(psd::write_binary_file(parent / "second.cue", std::vector<std::uint8_t>(second.begin(), second.end())));
+    psd::test::must(psd::write_binary_file(parent / "third.cue", std::vector<std::uint8_t>(third.begin(), third.end())));
+    const auto same = psd::test::must(psd::verify_discs(parent / "first.cue", parent / "second.cue", 4));
+    CHECK(same.match);
+    CHECK(same.differing_bytes == 0);
+    CHECK(same.sha256_original == same.sha256_rebuilt);
+    const auto different = psd::test::must(psd::verify_discs(parent / "first.cue", parent / "third.cue", 4));
+    CHECK_FALSE(different.match);
+    auto repeated = text;
+    repeated.insert(line + 1, "    FLAGS DCP DCP PRE\n");
+    psd::test::must(psd::write_binary_file(parent / "repeated.cue", std::vector<std::uint8_t>(repeated.begin(), repeated.end())));
+    const auto redundant = psd::test::must(psd::verify_discs(parent / "first.cue", parent / "repeated.cue", 4));
+    CHECK(redundant.match);
+    CHECK(redundant.differing_bytes == 0);
+}
+
+std::uint32_t root_lba(const std::vector<std::uint8_t>& iso) {
+    return little_endian(iso, 16U * 2048U + 156U + 2U);
+}
+
+void append_sectors(std::vector<std::uint8_t>& iso, std::vector<std::uint8_t> payload) {
+    const auto padded = ((payload.size() + 2047U) / 2048U) * 2048U;
+    payload.resize(padded);
+    iso.insert(iso.end(), payload.begin(), payload.end());
+    store_both(iso, 16U * 2048U + 80U, static_cast<std::uint32_t>(iso.size() / 2048U));
+}
+
+std::string target_from_splat(const std::filesystem::path& yaml_path) {
+    const auto yaml = psd::test::must(psd::read_binary_file(yaml_path));
+    const std::string text(yaml.begin(), yaml.end());
+    const std::string marker = "target_path: ";
+    const auto at = text.find(marker);
+    REQUIRE(at != std::string::npos);
+    auto end = text.find('\n', at);
+    if (end == std::string::npos) {
+        end = text.size();
+    }
+    auto path = text.substr(at + marker.size(), end - (at + marker.size()));
+    if (!path.empty() && path.back() == '\r') {
+        path.pop_back();
+    }
+    return path;
+}
+
+TEST_CASE("a missing SYSTEM.CNF prefers version 1 over an earlier copy") {
+    const auto dir = psd::test::make_temp_dir("psx_fallback");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    std::size_t slus = records.size();
+    std::size_t cnf = records.size();
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (record_named(records[index], "SLUS_009.99;1")) {
+            slus = index;
+        }
+        if (record_named(records[index], "SYSTEM.CNF;1")) {
+            cnf = index;
+        }
+    }
+    REQUIRE(slus < records.size());
+    REQUIRE(cnf < records.size());
+    const auto old_lba = little_endian(records[slus], 2);
+    const auto length = little_endian(records[slus], 10);
+    auto payload = std::vector<std::uint8_t>(iso.begin() + static_cast<std::ptrdiff_t>(old_lba) * 2048,
+                                             iso.begin() + static_cast<std::ptrdiff_t>(old_lba) * 2048 + length);
+    payload[0x10] = 0x00;
+    payload[0x11] = 0x01;
+    payload[0x12] = 0x01;
+    payload[0x13] = 0x80;
+    const auto extent = static_cast<std::uint32_t>(iso.size() / 2048U);
+    append_sectors(iso, payload);
+    records.erase(records.begin() + static_cast<std::ptrdiff_t>(cnf));
+    if (cnf < slus) {
+        --slus;
+    }
+    records[slus] = renamed_record(records[slus], "PSX.EXE;1");
+    auto early = renamed_record(records[slus], "PSX.EXE;2");
+    store_both(early, 2, extent);
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(slus), std::move(early));
+    write_records(iso, root_lba(iso), records);
+    const auto patched = dir / "fallback.iso";
+    psd::test::must(psd::write_binary_file(patched, iso));
+    const auto summary = psd::test::must(psd::inspect_disc(patched, false));
+    CHECK(summary.exe.initial_pc == 0x80012340U);
+
+    psd::ExtractOptions options;
+    options.emit_splat = true;
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(patched, out, options));
+    const auto relative = target_from_splat(out / "splat.yaml");
+    const auto host = psd::test::must(psd::read_binary_file(out / relative));
+    CHECK(host[0x10] == 0x40);
+    CHECK(host[0x13] == 0x80);
+}
+
+TEST_CASE("an associated file does not replace the boot executable") {
+    const auto dir = psd::test::make_temp_dir("associated_boot");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    std::size_t slus = records.size();
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (record_named(records[index], "SLUS_009.99;1")) {
+            slus = index;
+        }
+    }
+    REQUIRE(slus < records.size());
+    const auto old_lba = little_endian(records[slus], 2);
+    const auto length = little_endian(records[slus], 10);
+    auto payload = std::vector<std::uint8_t>(iso.begin() + static_cast<std::ptrdiff_t>(old_lba) * 2048,
+                                             iso.begin() + static_cast<std::ptrdiff_t>(old_lba) * 2048 + length);
+    payload[0x10] = 0x00;
+    payload[0x11] = 0x01;
+    payload[0x12] = 0x01;
+    payload[0x13] = 0x80;
+    const auto extent = static_cast<std::uint32_t>(iso.size() / 2048U);
+    append_sectors(iso, payload);
+    auto early = records[slus];
+    early[25] = static_cast<std::uint8_t>(early[25] | 0x04U);
+    store_both(early, 2, extent);
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(slus), std::move(early));
+    write_records(iso, root_lba(iso), records);
+    const auto patched = dir / "associated.iso";
+    psd::test::must(psd::write_binary_file(patched, iso));
+    const auto summary = psd::test::must(psd::inspect_disc(patched, false));
+    CHECK(summary.exe.initial_pc == 0x80012340U);
+
+    psd::ExtractOptions options;
+    options.emit_splat = true;
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(patched, out, options));
+    const auto host = psd::test::must(psd::read_binary_file(out / target_from_splat(out / "splat.yaml")));
+    CHECK(host[0x10] == 0x40);
+    CHECK(host[0x13] == 0x80);
+}
+
+TEST_CASE("the whole root SYSTEM.CNF is read before an extract writes files") {
+    const auto dir = psd::test::make_temp_dir("cnf_extents");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    std::size_t cnf = records.size();
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (record_named(records[index], "SYSTEM.CNF;1")) {
+            cnf = index;
+        }
+    }
+    REQUIRE(cnf < records.size());
+    const auto old_lba = little_endian(records[cnf], 2);
+    const auto length = little_endian(records[cnf], 10);
+    const std::string text(iso.begin() + static_cast<std::ptrdiff_t>(old_lba) * 2048,
+                           iso.begin() + static_cast<std::ptrdiff_t>(old_lba) * 2048 + length);
+    const auto first_lba = static_cast<std::uint32_t>(iso.size() / 2048U);
+    records[cnf][25] = static_cast<std::uint8_t>(records[cnf][25] | 0x80U);
+    store_both(records[cnf], 2, first_lba);
+    store_both(records[cnf], 10, 2048);
+    auto second = records[cnf];
+    second[25] = static_cast<std::uint8_t>(second[25] & ~0x80U);
+    store_both(second, 2, first_lba + 1U);
+    store_both(second, 10, static_cast<std::uint32_t>(text.size()));
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(cnf + 1U), second);
+    write_records(iso, root_lba(iso), records);
+    std::vector<std::uint8_t> blank(2048, static_cast<std::uint8_t>(' '));
+    blank.back() = static_cast<std::uint8_t>('\n');
+    append_sectors(iso, blank);
+    append_sectors(iso, std::vector<std::uint8_t>(text.begin(), text.end()));
+    const auto patched = dir / "split.iso";
+    psd::test::must(psd::write_binary_file(patched, iso));
+    const auto summary = psd::test::must(psd::inspect_disc(patched, false));
+    CHECK(summary.has_exe);
+    CHECK(summary.exe.initial_pc == 0x80012340U);
+    psd::test::must(psd::extract_disc(patched, dir / "out", {}));
+    const auto manifest = psd::test::must(psd::load_manifest(dir / "out" / "disc.json"));
+    CHECK(manifest.boot.exe.initial_pc == 0x80012340U);
+}
+
+TEST_CASE("a bad later SYSTEM.CNF extent does not replace existing files") {
+    const auto dir = psd::test::make_temp_dir("cnf_late");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    std::size_t cnf = records.size();
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (record_named(records[index], "SYSTEM.CNF;1")) {
+            cnf = index;
+        }
+    }
+    REQUIRE(cnf < records.size());
+    records[cnf][25] = static_cast<std::uint8_t>(records[cnf][25] | 0x80U);
+    auto second = records[cnf];
+    second[25] = static_cast<std::uint8_t>(second[25] & ~0x80U);
+    const std::string bad = "TCB = zz\n";
+    const auto extent = static_cast<std::uint32_t>(iso.size() / 2048U);
+    store_both(second, 2, extent);
+    store_both(second, 10, static_cast<std::uint32_t>(bad.size()));
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(cnf + 1U), second);
+    write_records(iso, root_lba(iso), records);
+    append_sectors(iso, std::vector<std::uint8_t>(bad.begin(), bad.end()));
+    const auto patched = dir / "late.iso";
+    psd::test::must(psd::write_binary_file(patched, iso));
+    const auto out = dir / "out";
+    std::filesystem::create_directories(out / "files");
+    const std::vector<std::uint8_t> marker{'k', 'e', 'e', 'p'};
+    psd::test::must(psd::write_binary_file(out / "files" / "README.TXT", marker));
+    const auto extracted = psd::extract_disc(patched, out, {});
+    CHECK_FALSE(extracted.ok());
+    CHECK(psd::test::must(psd::read_binary_file(out / "files" / "README.TXT")) == marker);
+    CHECK_FALSE(std::filesystem::exists(out / "disc.json"));
+}
+
+TEST_CASE("a nested SYSTEM.CNF does not replace the root executable") {
+    const auto dir = psd::test::make_temp_dir("nested_cnf");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    bool renamed_boot = false;
+    bool renamed_config = false;
+    for (auto& record : records) {
+        if (record_named(record, "SLUS_009.99;1")) {
+            record = renamed_record(record, "PSX.EXE;1");
+            renamed_boot = true;
+        } else if (record_named(record, "SYSTEM.CNF;1")) {
+            record = renamed_record(record, "NOTE;1");
+            renamed_config = true;
+        }
+    }
+    REQUIRE(renamed_boot);
+    REQUIRE(renamed_config);
+    write_records(iso, root_lba(iso), records);
+    const auto nested = find_record(iso, "F00;1");
+    const auto sector = static_cast<std::uint32_t>(nested / 2048U);
+    auto nested_records = directory_records(iso, sector);
+    bool renamed_nested = false;
+    for (auto& record : nested_records) {
+        if (record_named(record, "F00;1")) {
+            record = renamed_record(record, "SYSTEM.CNF;1");
+            renamed_nested = true;
+        }
+    }
+    REQUIRE(renamed_nested);
+    write_records(iso, sector, nested_records);
+    const auto patched = dir / "nested.iso";
+    psd::test::must(psd::write_binary_file(patched, iso));
+    const auto summary = psd::test::must(psd::inspect_disc(patched, false));
+    CHECK(summary.boot_path == "PSX.EXE");
+    CHECK(summary.has_exe);
+    CHECK(summary.exe.initial_pc == 0x80012340U);
+    psd::test::must(psd::extract_disc(patched, dir / "out", {}));
 }
 
 TEST_CASE("an existing temporary neighbor is not reused") {
@@ -1001,6 +1283,92 @@ TEST_CASE("a gap cannot overwrite a file and an alias must match its file") {
     CHECK(psd::test::must(psd::read_binary_file(dir / "kept.bin")) == marker);
 }
 
+TEST_CASE("the root SYSTEM.CNF version 1 is preferred") {
+    const auto dir = psd::test::make_temp_dir("cnf_version");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    std::size_t cnf = records.size();
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (record_named(records[index], "SYSTEM.CNF;1")) {
+            cnf = index;
+        }
+    }
+    REQUIRE(cnf < records.size());
+    auto alternate = renamed_record(records[cnf], "SYSTEM.CNF;2");
+    const std::string text = "BOOT = cdrom:\\README.TXT;1\n";
+    const auto extent = static_cast<std::uint32_t>(iso.size() / 2048U);
+    store_both(alternate, 2, extent);
+    store_both(alternate, 10, static_cast<std::uint32_t>(text.size()));
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(cnf), alternate);
+    write_records(iso, root_lba(iso), records);
+    append_sectors(iso, std::vector<std::uint8_t>(text.begin(), text.end()));
+    const auto patched = dir / "configs.iso";
+    psd::test::must(psd::write_binary_file(patched, iso));
+    const auto summary = psd::test::must(psd::inspect_disc(patched, false));
+    CHECK(summary.boot_path == "SLUS_009.99");
+    CHECK(summary.has_exe);
+    CHECK(summary.exe.initial_pc == 0x80012340U);
+}
+
+TEST_CASE("an associated file can share a version with the ordinary executable") {
+    const auto dir = psd::test::make_temp_dir("associated_version");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    std::size_t slus = records.size();
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (record_named(records[index], "SLUS_009.99;1")) {
+            slus = index;
+        }
+    }
+    REQUIRE(slus < records.size());
+    const auto old_lba = little_endian(records[slus], 2);
+    const auto length = little_endian(records[slus], 10);
+    auto payload = std::vector<std::uint8_t>(iso.begin() + static_cast<std::ptrdiff_t>(old_lba) * 2048,
+                                             iso.begin() + static_cast<std::ptrdiff_t>(old_lba) * 2048 + length);
+    payload[0x10] = 0x00;
+    payload[0x11] = 0x01;
+    payload[0x12] = 0x01;
+    payload[0x13] = 0x80;
+    auto early = renamed_record(records[slus], "SLUS_009.99;2");
+    store_both(early, 2, static_cast<std::uint32_t>(iso.size() / 2048U));
+    append_sectors(iso, payload);
+    const std::string associated_text = "associated resource";
+    auto associated = records[slus];
+    associated[25] = static_cast<std::uint8_t>(associated[25] | 0x04U);
+    store_both(associated, 2, static_cast<std::uint32_t>(iso.size() / 2048U));
+    store_both(associated, 10, static_cast<std::uint32_t>(associated_text.size()));
+    append_sectors(iso, std::vector<std::uint8_t>(associated_text.begin(), associated_text.end()));
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(slus), associated);
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(slus), std::move(early));
+    write_records(iso, root_lba(iso), records);
+    const auto patched = dir / "shared.iso";
+    psd::test::must(psd::write_binary_file(patched, iso));
+    const auto summary = psd::test::must(psd::inspect_disc(patched, false));
+    CHECK(summary.exe.initial_pc == 0x80012340U);
+    psd::ExtractOptions options;
+    options.emit_splat = true;
+    const auto extracted = dir / "out";
+    psd::test::must(psd::extract_disc(patched, extracted, options));
+    const auto host = psd::test::must(psd::read_binary_file(extracted / target_from_splat(extracted / "splat.yaml")));
+    CHECK(host[0x10] == 0x40);
+    CHECK(host[0x13] == 0x80);
+}
+
+TEST_CASE("a manifest directory is left untouched") {
+    const auto dir = psd::test::make_temp_dir("manifest_directory");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto manifest_dir = dir / "out" / "disc.json";
+    std::filesystem::create_directories(manifest_dir);
+    const std::vector<std::uint8_t> marker{'k', 'e', 'e', 'p'};
+    psd::test::must(psd::write_binary_file(manifest_dir / "notes.txt", marker));
+    const auto extracted = psd::extract_disc(disc.cue_path, dir / "out", {});
+    CHECK_FALSE(extracted.ok());
+    CHECK(std::filesystem::is_directory(manifest_dir));
+    CHECK(psd::test::must(psd::read_binary_file(manifest_dir / "notes.txt")) == marker);
+}
+
 TEST_CASE("a failed rebuild removes its temporary image") {
     const auto dir = psd::test::make_temp_dir("temp_cleanup");
     const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
@@ -1026,6 +1394,69 @@ TEST_CASE("a failed rebuild removes its temporary image") {
     CHECK_FALSE(psd::build_disc(out / "disc.json", dir / "full").ok());
     CHECK(psd::test::must(psd::read_binary_file(sentinel)) == std::vector<std::uint8_t>{'Z'});
     CHECK(psd::test::must(psd::read_binary_file(dir / "full.bin.psd-tmp")) == std::vector<std::uint8_t>{'k'});
+}
+
+TEST_CASE("extract does not overwrite the image it is reading") {
+    const auto dir = psd::test::make_temp_dir("source_guard");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto source_hash = psd::test::must(psd::sha256_file(disc.bin_path));
+    const auto source_size = std::filesystem::file_size(disc.bin_path);
+    const auto copied = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto same = dir / "same";
+    std::filesystem::create_directories(same);
+    const auto image = same / "system_area.bin";
+    psd::test::must(psd::write_binary_file(image, copied));
+    auto cue_bytes = psd::test::must(psd::read_binary_file(disc.cue_path));
+    std::string cue_text(cue_bytes.begin(), cue_bytes.end());
+    const auto name_at = cue_text.find("disc.bin");
+    REQUIRE(name_at != std::string::npos);
+    cue_text.replace(name_at, std::string("disc.bin").size(), "system_area.bin");
+    psd::test::must(psd::write_binary_file(same / "disc.cue", std::vector<std::uint8_t>(cue_text.begin(), cue_text.end())));
+    const auto before_hash = psd::test::must(psd::sha256_file(image));
+    const auto before_size = std::filesystem::file_size(image);
+    const auto extracted = psd::extract_disc(same / "disc.cue", same, {});
+    CHECK_FALSE(extracted.ok());
+    CHECK(extracted.message().find("refusing to overwrite input") != std::string::npos);
+    CHECK(std::filesystem::file_size(image) == before_size);
+    CHECK(psd::test::must(psd::sha256_file(image)) == before_hash);
+    CHECK_FALSE(std::filesystem::exists(same / "disc.json"));
+    CHECK_FALSE(std::filesystem::exists(same / "files"));
+
+    psd::test::must(psd::extract_disc(disc.cue_path, dir / "out", {}));
+    CHECK(std::filesystem::file_size(disc.bin_path) == source_size);
+    CHECK(psd::test::must(psd::sha256_file(disc.bin_path)) == source_hash);
+}
+
+TEST_CASE("a failed extract keeps the previous files") {
+    const auto dir = psd::test::make_temp_dir("extract_reserve");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    const std::string edited = "pending edit\n";
+    psd::test::must(psd::write_binary_file(out / "files" / "README.TXT", std::vector<std::uint8_t>(edited.begin(), edited.end())));
+    const auto manifest_hash = psd::test::must(psd::sha256_file(out / "disc.json"));
+    for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
+        auto occupied = out / "disc.json";
+        occupied += attempt == 0U ? std::string(".psd-tmp") : (std::string(".psd-tmp-") + std::to_string(attempt));
+        psd::test::must(psd::write_binary_file(occupied, std::vector<std::uint8_t>{'k'}));
+    }
+    const auto blocked = psd::extract_disc(disc.cue_path, out, {});
+    CHECK_FALSE(blocked.ok());
+    const auto readme = psd::test::must(psd::read_binary_file(out / "files" / "README.TXT"));
+    CHECK(std::string(readme.begin(), readme.end()) == edited);
+    CHECK(psd::test::must(psd::sha256_file(out / "disc.json")) == manifest_hash);
+
+    std::filesystem::remove(out / "disc.json.psd-tmp");
+    for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
+        auto occupied = out / "disc.json";
+        occupied += attempt == 0U ? std::string(".psd-newbak") : (std::string(".psd-newbak-") + std::to_string(attempt));
+        psd::test::must(psd::write_binary_file(occupied, std::vector<std::uint8_t>{'b'}));
+    }
+    const auto backups_full = psd::extract_disc(disc.cue_path, out, {});
+    CHECK_FALSE(backups_full.ok());
+    const auto still = psd::test::must(psd::read_binary_file(out / "files" / "README.TXT"));
+    CHECK(std::string(still.begin(), still.end()) == edited);
+    CHECK(psd::test::must(psd::sha256_file(out / "disc.json")) == manifest_hash);
 }
 
 TEST_CASE("a failed publish restores every output it replaced") {
@@ -1084,3 +1515,75 @@ TEST_CASE("an overlapping audio track is rejected before the image is replaced")
     CHECK(psd::test::must(psd::read_binary_file(dir / "kept.bin")) == marker);
 }
 
+TEST_CASE("a SYSTEM.CNF without BOOT does not hide version 1") {
+    const auto dir = psd::test::make_temp_dir("cnf_unparsed");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    std::size_t cnf = records.size();
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (record_named(records[index], "SYSTEM.CNF;1")) {
+            cnf = index;
+        }
+    }
+    REQUIRE(cnf < records.size());
+    auto alternate = renamed_record(records[cnf], "SYSTEM.CNF;2");
+    const std::string text = "NOTE=unused alternative\n";
+    const auto extent = static_cast<std::uint32_t>(iso.size() / 2048U);
+    store_both(alternate, 2, extent);
+    store_both(alternate, 10, static_cast<std::uint32_t>(text.size()));
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(cnf), alternate);
+    write_records(iso, root_lba(iso), records);
+    append_sectors(iso, std::vector<std::uint8_t>(text.begin(), text.end()));
+    const auto patched = dir / "configs.iso";
+    psd::test::must(psd::write_binary_file(patched, iso));
+    const auto summary = psd::test::must(psd::inspect_disc(patched, false));
+    CHECK(summary.boot_path == "SLUS_009.99");
+    CHECK(summary.has_exe);
+    CHECK(summary.exe.initial_pc == 0x80012340U);
+    psd::test::must(psd::extract_disc(patched, dir / "out", {}));
+    CHECK(std::filesystem::exists(dir / "out" / "disc.json"));
+}
+
+TEST_CASE("a broken primary SYSTEM.CNF is rejected before extraction") {
+    const auto dir = psd::test::make_temp_dir("cnf_primary");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    std::size_t cnf = records.size();
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (record_named(records[index], "SYSTEM.CNF;1")) {
+            cnf = index;
+        }
+    }
+    REQUIRE(cnf < records.size());
+    const auto lba = little_endian(records[cnf], 2);
+    const auto length = little_endian(records[cnf], 10);
+    const std::string bad = "NOTE=unused alternative\n";
+    REQUIRE(bad.size() <= length);
+    const auto at = static_cast<std::size_t>(lba) * 2048U;
+    REQUIRE(at < iso.size());
+    REQUIRE(static_cast<std::size_t>(length) <= iso.size() - at);
+    std::fill(iso.begin() + static_cast<std::ptrdiff_t>(at),
+              iso.begin() + static_cast<std::ptrdiff_t>(at + length), static_cast<std::uint8_t>(0));
+    std::copy(bad.begin(), bad.end(), iso.begin() + static_cast<std::ptrdiff_t>(at));
+    store_both(records[cnf], 10, static_cast<std::uint32_t>(bad.size()));
+    auto alternate = renamed_record(records[cnf], "SYSTEM.CNF;2");
+    const std::string text = "BOOT = cdrom:\\SLUS_009.99;1\n";
+    const auto extent = static_cast<std::uint32_t>(iso.size() / 2048U);
+    store_both(alternate, 2, extent);
+    store_both(alternate, 10, static_cast<std::uint32_t>(text.size()));
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(cnf + 1U), std::move(alternate));
+    write_records(iso, root_lba(iso), records);
+    append_sectors(iso, std::vector<std::uint8_t>(text.begin(), text.end()));
+    const auto patched = dir / "broken.iso";
+    psd::test::must(psd::write_binary_file(patched, iso));
+    const auto summary = psd::inspect_disc(patched, false);
+    CHECK_FALSE(summary.ok());
+    CHECK(summary.message().find("BOOT") != std::string::npos);
+    const auto extracted_dir = dir / "out";
+    const auto extracted = psd::extract_disc(patched, extracted_dir, {});
+    CHECK_FALSE(extracted.ok());
+    CHECK(extracted.message().find("BOOT") != std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(extracted_dir));
+}
