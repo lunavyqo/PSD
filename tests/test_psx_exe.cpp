@@ -66,8 +66,10 @@ TEST_CASE("ps-x exe header and splat starter") {
 
     const auto yaml = psd::format_splat_starter_yaml(exe.value(), "files/SLUS_009.99", "abc");
     CHECK(yaml.find("platform: psx") != std::string::npos);
-    CHECK(yaml.find("0x80010000") != std::string::npos);
-    CHECK(yaml.find("[0x0, header]") != std::string::npos);
+    CHECK(yaml.find("type: header") != std::string::npos);
+    CHECK(yaml.find("start: 0x800") != std::string::npos);
+    CHECK(yaml.find("vram: 0x80010000") != std::string::npos);
+    CHECK(yaml.find("[0x800, c, main]") != std::string::npos);
     CHECK(yaml.find("# sha256: abc") != std::string::npos);
 
     auto junked = bytes;
