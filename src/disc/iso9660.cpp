@@ -123,11 +123,15 @@ std::string IsoDirectoryRecord::normalized_name() const {
     if (is_special_dot()) {
         return file_identifier.size() == 1 && file_identifier[0] == '\x01' ? ".." : ".";
     }
-    const auto version = file_identifier.find(';');
-    if (version == std::string::npos) {
-        return file_identifier;
+    auto name = file_identifier;
+    const auto version = name.find(';');
+    if (version != std::string::npos) {
+        name.erase(version);
     }
-    return file_identifier.substr(0, version);
+    if (name.size() > 1 && name.back() == '.') {
+        name.pop_back();
+    }
+    return name;
 }
 
 Result<IsoDirectoryRecord> parse_directory_record(std::span<const std::uint8_t> bytes) {

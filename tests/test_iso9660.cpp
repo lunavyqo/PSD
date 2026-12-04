@@ -50,7 +50,13 @@ TEST_CASE("iso parser reads the synthetic xa volume and a sector-crossing direct
     CHECK(volume.m_path_table.size() == 2048);
 }
 
-TEST_CASE("xa system use fields are big-endian") {
+TEST_CASE("xa attributes are big-endian and version dots are stripped") {
+    psd::IsoDirectoryRecord named;
+    named.file_identifier = "NAME.;1";
+    CHECK(named.normalized_name() == "NAME");
+    named.file_identifier = "README.TXT;1";
+    CHECK(named.normalized_name() == "README.TXT");
+
     psd::BinaryWriter writer;
     writer.write_u8(0);
     writer.write_u8(0);
@@ -79,4 +85,5 @@ TEST_CASE("xa system use fields are big-endian") {
     CHECK(record.xa_user == 0x0002);
     CHECK(record.xa_attributes == 0x0D55);
     CHECK(record.xa_file_number == 3);
+    CHECK(record.normalized_name() == "NAME");
 }
