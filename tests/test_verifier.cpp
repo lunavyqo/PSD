@@ -29,3 +29,10 @@ TEST_CASE("verifier matches identical images and names a flipped user byte") {
     CHECK(report.diffs.front().lba == disc.readme_lba);
     CHECK(report.diffs.front().region == "user_data");
 }
+
+TEST_CASE("verifier reports a sector-size mismatch instead of failing") {
+    const auto dir = psd::test::make_temp_dir("verify_size");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir));
+    const auto report = psd::test::must(psd::verify_discs(disc.cue_path, disc.iso_path, 10));
+    CHECK_FALSE(report.match);
+}

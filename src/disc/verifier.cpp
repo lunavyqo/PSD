@@ -117,7 +117,65 @@ Result<VerifyReport> verify_discs(const std::filesystem::path& original,
             (right->cue.byte_length % right->cue.sector_size) != 0) {
             return Error{"track " + std::to_string(number) + " is not a whole number of sectors"};
         }
-        if (left->cue.sector_size != right->cue.sector_size || left->cue.byte_length != right->cue.byte_length) {
+        if (left->cue.sector_size != right->cue.sector_size) {
+            report.match = false;
+            auto hash_side = [&](const DiscImage& image, const DiscTrack& track, Sha256Stream& hasher) -> Result<void> {
+                std::vector<std::uint8_t> sector(track.cue.sector_size);
+                const auto count = static_cast<std::uint32_t>(track.cue.byte_length / track.cue.sector_size);
+                for (std::uint32_t index = 0; index < count; ++index) {
+                    PSD_TRY(image.read_track_bytes(number, static_cast<std::uint64_t>(index) * track.cue.sector_size, sector));
+                    hasher.update(sector);
+                }
+                return {};
+            };
+            PSD_TRY(hash_side(left_image, *left, left_hash));
+            PSD_TRY(hash_side(right_image, *right, right_hash));
+            const auto left_count = static_cast<std::uint32_t>(left->cue.byte_length / left->cue.sector_size);
+            const auto right_count = static_cast<std::uint32_t>(right->cue.byte_length / right->cue.sector_size);
+            const auto shared_count = std::min(left_count, right_count);
+            const auto prefix = std::min(left->cue.sector_size, right->cue.sector_size);
+            std::vector<std::uint8_t> left_prefix(prefix);
+            std::vector<std::uint8_t> right_prefix(prefix);
+            for (std::uint32_t index = 0; index < shared_count; ++index) {
+                PSD_TRY(left_image.read_track_bytes(number, static_cast<std::uint64_t>(index) * left->cue.sector_size, left_prefix));
+                PSD_TRY(right_image.read_track_bytes(number, static_cast<std::uint64_t>(index) * right->cue.sector_size, right_prefix));
+                bool recorded = false;
+                bool differ = false;
+                for (std::size_t byte = 0; byte < prefix; ++byte) {
+                    if (left_prefix[byte] == right_prefix[byte]) {
+                        continue;
+                    }
+                    differ = true;
+                    ++report.differing_bytes;
+                    if (!recorded && report.diffs.size() < limit) {
+                        SectorDiff diff;
+                        diff.track = number;
+                        diff.lba = index;
+                        diff.region = "sector_size";
+                        diff.byte_offset = byte;
+                        diff.expected = left_prefix[byte];
+                        diff.actual = right_prefix[byte];
+                        report.diffs.push_back(diff);
+                        recorded = true;
+                    }
+                }
+                const auto tail = static_cast<std::uint64_t>(std::max(left->cue.sector_size, right->cue.sector_size) - prefix);
+                report.differing_bytes += tail;
+                if (differ || tail != 0) {
+                    ++report.differing_sectors;
+                }
+            }
+            if (left_count > shared_count) {
+                report.differing_sectors += static_cast<std::size_t>(left_count - shared_count);
+                report.differing_bytes += static_cast<std::uint64_t>(left_count - shared_count) * left->cue.sector_size;
+            }
+            if (right_count > shared_count) {
+                report.differing_sectors += static_cast<std::size_t>(right_count - shared_count);
+                report.differing_bytes += static_cast<std::uint64_t>(right_count - shared_count) * right->cue.sector_size;
+            }
+            continue;
+        }
+        if (left->cue.byte_length != right->cue.byte_length) {
             report.match = false;
         }
         const auto sector_size = left->cue.sector_size;
