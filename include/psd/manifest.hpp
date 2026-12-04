@@ -42,6 +42,8 @@ struct ManifestTrack {
     int file_group = 0;
     std::string host_file;
     std::string pregap_file;
+    std::string pregap_command;
+    std::string postgap_command;
     std::string sha256;
     bool is_data = false;
 };
@@ -112,6 +114,7 @@ struct ManifestDirectory {
     std::uint32_t lba = 0;
     std::uint32_t size = 0;
     std::string raw_file;
+    std::string verbatim_file;
     std::vector<SubheaderSpec> subheaders;
     std::vector<ManifestDirEntry> entries;
 };
@@ -178,6 +181,9 @@ struct DiscManifest {
     std::string volume_descriptors_file;
     std::string l_path_table_file;
     std::string m_path_table_file;
+    std::string volume_descriptors_raw_file;
+    std::string l_path_table_raw_file;
+    std::string m_path_table_raw_file;
     std::uint32_t l_path_table_lba = 0;
     std::uint32_t m_path_table_lba = 0;
     std::uint32_t l_path_table_size = 0;

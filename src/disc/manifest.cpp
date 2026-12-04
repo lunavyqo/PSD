@@ -5,7 +5,6 @@
 #include <fstream>
 #include <stdexcept>
 #include <string_view>
-#include <string_view>
 
 namespace psd {
 namespace {
@@ -78,6 +77,13 @@ std::string json_ascii(std::string_view text) {
     return out;
 }
 
+std::string json_string(const Json& json, const char* key) {
+    if (!json.contains(key) || json.at(key).is_null()) {
+        return {};
+    }
+    return json.at(key).get<std::string>();
+}
+
 std::optional<std::uint32_t> optional_u32(const Json& json, const char* key) {
     if (!json.contains(key) || json.at(key).is_null()) {
         return std::nullopt;
@@ -108,6 +114,9 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
         root["volume_descriptor_subheaders"] = subheaders_json(manifest.volume_descriptor_subheaders);
         root["l_path_subheaders"] = subheaders_json(manifest.l_path_subheaders);
         root["m_path_subheaders"] = subheaders_json(manifest.m_path_subheaders);
+        root["volume_descriptors_raw_file"] = manifest.volume_descriptors_raw_file;
+        root["l_path_table_raw_file"] = manifest.l_path_table_raw_file;
+        root["m_path_table_raw_file"] = manifest.m_path_table_raw_file;
 
         Json tracks = Json::array();
         for (const auto& track : manifest.tracks) {
@@ -122,6 +131,8 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
             json["file_group"] = track.file_group;
             json["host_file"] = track.host_file;
             json["pregap_file"] = track.pregap_file;
+            json["pregap_command"] = track.pregap_command;
+            json["postgap_command"] = track.postgap_command;
             json["sha256"] = track.sha256;
             json["is_data"] = track.is_data;
             tracks.push_back(std::move(json));
@@ -194,6 +205,7 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
             json["lba"] = directory.lba;
             json["size"] = directory.size;
             json["raw_file"] = directory.raw_file;
+            json["verbatim_file"] = directory.verbatim_file;
             json["subheaders"] = subheaders_json(directory.subheaders);
             Json entries = Json::array();
             for (const auto& entry : directory.entries) {
@@ -340,6 +352,9 @@ Result<DiscManifest> load_manifest(const std::filesystem::path& path) {
         manifest.volume_descriptor_subheaders = subheaders_from(root.at("volume_descriptor_subheaders"));
         manifest.l_path_subheaders = subheaders_from(root.at("l_path_subheaders"));
         manifest.m_path_subheaders = subheaders_from(root.at("m_path_subheaders"));
+        manifest.volume_descriptors_raw_file = json_string(root, "volume_descriptors_raw_file");
+        manifest.l_path_table_raw_file = json_string(root, "l_path_table_raw_file");
+        manifest.m_path_table_raw_file = json_string(root, "m_path_table_raw_file");
 
         for (const auto& json : root.at("tracks")) {
             ManifestTrack track;
@@ -355,6 +370,8 @@ Result<DiscManifest> load_manifest(const std::filesystem::path& path) {
             track.file_group = json.at("file_group").get<int>();
             track.host_file = json.at("host_file").get<std::string>();
             track.pregap_file = json.at("pregap_file").get<std::string>();
+            track.pregap_command = json_string(json, "pregap_command");
+            track.postgap_command = json_string(json, "postgap_command");
             track.sha256 = json.at("sha256").get<std::string>();
             track.is_data = json.at("is_data").get<bool>();
             manifest.tracks.push_back(std::move(track));
@@ -418,6 +435,7 @@ Result<DiscManifest> load_manifest(const std::filesystem::path& path) {
             directory.lba = json.at("lba").get<std::uint32_t>();
             directory.size = json.at("size").get<std::uint32_t>();
             directory.raw_file = json.at("raw_file").get<std::string>();
+            directory.verbatim_file = json_string(json, "verbatim_file");
             directory.subheaders = subheaders_from(json.at("subheaders"));
             for (const auto& item : json.at("entries")) {
                 ManifestDirEntry entry;
