@@ -44,12 +44,14 @@ Result<void> read_record_fields(BinaryReader& reader, IsoDirectoryRecord& record
     }
     if (record.system_use.size() >= 14 && record.system_use[6] == 'X' && record.system_use[7] == 'A') {
         record.xa_present = true;
-        record.xa_group = static_cast<std::uint16_t>(record.system_use[0] |
-                                                     (static_cast<std::uint16_t>(record.system_use[1]) << 8U));
-        record.xa_user = static_cast<std::uint16_t>(record.system_use[2] |
-                                                    (static_cast<std::uint16_t>(record.system_use[3]) << 8U));
-        record.xa_attributes = static_cast<std::uint16_t>(record.system_use[4] |
-                                                         (static_cast<std::uint16_t>(record.system_use[5]) << 8U));
+        // CD-ROM XA stores the 16-bit system-use fields big-endian.
+        const auto read_be16 = [&](std::size_t index) {
+            return static_cast<std::uint16_t>((static_cast<std::uint16_t>(record.system_use[index]) << 8U) |
+                                              record.system_use[index + 1]);
+        };
+        record.xa_group = read_be16(0);
+        record.xa_user = read_be16(2);
+        record.xa_attributes = read_be16(4);
         record.xa_file_number = record.system_use[8];
     }
     return {};

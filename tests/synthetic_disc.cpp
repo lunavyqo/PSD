@@ -44,9 +44,9 @@ Result<std::vector<std::uint8_t>> directory_record(std::uint32_t lba,
     if ((identifier.size() % 2U) == 0U) {
         writer.write_u8(0);
     }
-    writer.write_u16_le(0);
-    writer.write_u16_le(0);
-    writer.write_u16_le(attributes);
+    writer.write_u16_be(0);
+    writer.write_u16_be(0);
+    writer.write_u16_be(attributes);
     writer.write_u8(static_cast<std::uint8_t>('X'));
     writer.write_u8(static_cast<std::uint8_t>('A'));
     writer.write_u8(file_number);
