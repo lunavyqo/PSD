@@ -25,12 +25,12 @@ std::string upper_copy(std::string_view text) {
 Result<std::string> read_text_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        return Error{"failed to open cue sheet " + path.string()};
+        return Error{"failed to open cue sheet " + path_to_utf8(path)};
     }
     std::ostringstream buffer;
     buffer << in.rdbuf();
     if (in.bad()) {
-        return Error{"failed to read cue sheet " + path.string()};
+        return Error{"failed to read cue sheet " + path_to_utf8(path)};
     }
     return buffer.str();
 }
@@ -156,12 +156,12 @@ Result<CueSheet> parse_cue_text(std::string_view text, const std::filesystem::pa
                 return Error{"only BINARY cue files are supported (" + file_name + ")"};
             }
             CueFile file;
-            file.path = cue_directory / file_name;
+            file.path = cue_directory / path_from_utf8(file_name);
             file.type = file_type;
             std::error_code error;
             const auto size = std::filesystem::file_size(file.path, error);
             if (error) {
-                return Error{"cue data file is missing: " + file.path.string()};
+                return Error{"cue data file is missing: " + path_to_utf8(file.path)};
             }
             file.size_bytes = static_cast<std::uint64_t>(size);
             sheet.files.push_back(std::move(file));
@@ -280,7 +280,7 @@ Result<CueSheet> parse_cue_text(std::string_view text, const std::filesystem::pa
         }
         if (sector_size == 0 || (sheet.files[file_index].size_bytes % sector_size) != 0U) {
             return Error{"cue data file size is not a multiple of its sector size: " +
-                         sheet.files[file_index].path.string()};
+                         path_to_utf8(sheet.files[file_index].path)};
         }
         const auto file_sectors =
             static_cast<std::uint32_t>(sheet.files[file_index].size_bytes / sector_size);
@@ -319,7 +319,7 @@ Result<void> write_cue_sheet(const CueSheet& sheet, const std::filesystem::path&
             if (track.file_index < 0 || static_cast<std::size_t>(track.file_index) >= sheet.files.size()) {
                 return Error{"cue track references a missing FILE"};
             }
-            const auto name = sheet.files[static_cast<std::size_t>(track.file_index)].path.filename().string();
+            const auto name = path_to_utf8(sheet.files[static_cast<std::size_t>(track.file_index)].path.filename());
             out << "FILE \"" << name << "\" BINARY\n";
         }
         out << "  TRACK " << (track.number < 10 ? "0" : "") << track.number << ' ' << track.type << '\n';

@@ -203,7 +203,7 @@ int main(int argc, char** argv) {
                 fmt::print(stderr, "{}\n", built.message());
                 return 1;
             }
-            fmt::print("Wrote {}\n", built.value().string());
+            fmt::print("Wrote {}\n", psd::path_to_utf8(built.value()));
             return 0;
         }
         if (verify->parsed()) {

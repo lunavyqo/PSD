@@ -1,3 +1,4 @@
+#include "psd/util.hpp"
 #include "synthetic_disc.hpp"
 #include "test_support.hpp"
 
@@ -223,5 +224,55 @@ TEST_CASE("a unicode disc path is not narrowed before it is opened") {
         throw std::runtime_error(inspected.output);
     }
     CHECK(inspected.output.find("PSDDISC") != std::string::npos);
+}
+
+TEST_CASE("a unicode output path and cue file name round-trip") {
+    const auto dir = psd::test::make_temp_dir("unicode_out");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto extracted = run_psd({L"rom", L"extract", disc.cue_path.wstring(), L"-o", (dir / "out").wstring()});
+    if (extracted.code != 0) {
+        throw std::runtime_error(extracted.output);
+    }
+    const auto prefix = dir / L"映像";
+    const auto built = run_psd({L"disc", L"build", (dir / "out" / "disc.json").wstring(), L"-o", prefix.wstring()});
+    if (built.code != 0) {
+        throw std::runtime_error(built.output);
+    }
+    CHECK(std::filesystem::exists(prefix.wstring() + L".cue"));
+    CHECK(std::filesystem::exists(prefix.wstring() + L".bin"));
+    CHECK(built.output.find("Illegal byte sequence") == std::string::npos);
+    const auto reopened = run_psd({L"disc", L"inspect", prefix.wstring() + L".cue"});
+    if (reopened.code != 0) {
+        throw std::runtime_error(reopened.output);
+    }
+    CHECK(reopened.output.find("PSDDISC") != std::string::npos);
+
+    const auto iso_out = dir / "iso-out";
+    const auto iso_extracted = run_psd({L"disc", L"extract", disc.iso_path.wstring(), L"-o", iso_out.wstring()});
+    if (iso_extracted.code != 0) {
+        throw std::runtime_error(iso_extracted.output);
+    }
+    const auto iso_prefix = dir / L"音楽";
+    const auto iso_built = run_psd({L"disc", L"build", (iso_out / "disc.json").wstring(), L"-o", iso_prefix.wstring()});
+    if (iso_built.code != 0) {
+        throw std::runtime_error(iso_built.output);
+    }
+    CHECK(std::filesystem::exists(iso_prefix.wstring() + L".iso"));
+    CHECK(iso_built.output.find("Illegal byte sequence") == std::string::npos);
+
+    const auto named = dir / L"音楽.bin";
+    std::filesystem::copy_file(disc.bin_path, named);
+    const std::wstring cue_wide = L"FILE \"音楽.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n";
+    const auto needed = WideCharToMultiByte(CP_UTF8, 0, cue_wide.data(), static_cast<int>(cue_wide.size()), nullptr, 0, nullptr, nullptr);
+    REQUIRE(needed > 0);
+    std::string cue_utf8(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, cue_wide.data(), static_cast<int>(cue_wide.size()), cue_utf8.data(), needed, nullptr, nullptr);
+    const auto cue_path = dir / "music.cue";
+    psd::test::must(psd::write_binary_file(cue_path, std::vector<std::uint8_t>(cue_utf8.begin(), cue_utf8.end())));
+    const auto named_cue = run_psd({L"disc", L"inspect", cue_path.wstring()});
+    if (named_cue.code != 0) {
+        throw std::runtime_error(named_cue.output);
+    }
+    CHECK(named_cue.output.find("PSDDISC") != std::string::npos);
 }
 #endif

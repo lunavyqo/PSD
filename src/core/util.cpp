@@ -171,6 +171,24 @@ std::filesystem::path path_from_utf8(std::string_view text) {
 #endif
 }
 
+std::string path_to_utf8(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto wide = path.wstring();
+    if (wide.empty()) {
+        return {};
+    }
+    const auto needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string text(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), text.data(), needed, nullptr, nullptr);
+    return text;
+#else
+    return path.string();
+#endif
+}
+
 std::string trim_copy(std::string_view text) {
     std::size_t begin = 0;
     while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r')) {
