@@ -23,6 +23,7 @@ namespace psd {
 [[nodiscard]] bool iequals(std::string_view lhs, std::string_view rhs);
 
 [[nodiscard]] Result<std::string> sanitize_iso_path(std::string_view iso_path);
+[[nodiscard]] Result<void> check_manifest_relative_path(std::string_view relative);
 
 [[nodiscard]] std::uint32_t div_ceil_u32(std::uint32_t value, std::uint32_t divisor);
 

@@ -24,6 +24,11 @@ TEST_CASE("paths are sanitized and binary files round-trip") {
     CHECK_FALSE(psd::sanitize_iso_path("BAD:NAME.BIN").ok());
     CHECK_FALSE(psd::sanitize_iso_path("CON.BIN").ok());
     CHECK_FALSE(psd::sanitize_iso_path("TRAILING.TXT.").ok());
+    CHECK(psd::check_manifest_relative_path("files/README.TXT").ok());
+    CHECK_FALSE(psd::check_manifest_relative_path("../x").ok());
+    CHECK_FALSE(psd::check_manifest_relative_path("/abs").ok());
+    CHECK_FALSE(psd::check_manifest_relative_path("C:/x").ok());
+    CHECK_FALSE(psd::check_manifest_relative_path("files/../../x").ok());
 
     const std::uint8_t sample[] = {0x0A, 0xB0};
     CHECK(psd::to_hex(sample) == "0ab0");

@@ -216,6 +216,34 @@ Result<std::string> sanitize_iso_path(std::string_view iso_path) {
     return out;
 }
 
+Result<void> check_manifest_relative_path(std::string_view relative) {
+    if (relative.empty()) {
+        return Error{"refusing an empty manifest path"};
+    }
+    if (relative.front() == '/' || relative.front() == '\\') {
+        return Error{"refusing an absolute manifest path"};
+    }
+    std::string component;
+    auto flush = [&]() -> Result<void> {
+        if (component.empty() || component == "." || component == "..") {
+            return Error{"refusing an unsafe manifest path"};
+        }
+        if (component.find(':') != std::string::npos) {
+            return Error{"refusing a drive-letter manifest path"};
+        }
+        component.clear();
+        return {};
+    };
+    for (const char character : relative) {
+        if (character == '/' || character == '\\') {
+            PSD_TRY(flush());
+        } else {
+            component.push_back(character);
+        }
+    }
+    return flush();
+}
+
 std::uint32_t div_ceil_u32(std::uint32_t value, std::uint32_t divisor) {
     if (value == 0) {
         return 0;
