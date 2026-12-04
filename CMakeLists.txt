@@ -80,7 +80,8 @@ add_library(psd_core STATIC
     src/disc/disc_image.cpp
     src/disc/iso9660.cpp
     src/disc/psx_exe.cpp
-    src/disc/manifest.cpp)
+    src/disc/manifest.cpp
+    src/disc/extractor.cpp)
 target_include_directories(psd_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(psd_core
     PUBLIC fmt::fmt
@@ -100,7 +101,8 @@ add_executable(psd_tests
     tests/test_disc_image.cpp
     tests/test_iso9660.cpp
     tests/test_psx_exe.cpp
-    tests/test_manifest.cpp)
+    tests/test_manifest.cpp
+    tests/test_extractor.cpp)
 target_include_directories(psd_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 target_link_libraries(psd_tests PRIVATE psd_core doctest::doctest nlohmann_json::nlohmann_json psd_warnings)
 

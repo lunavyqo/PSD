@@ -1,0 +1,803 @@
+#include "psd/extractor.hpp"
+
+#include "psd/iso9660.hpp"
+#include "psd/sha256.hpp"
+#include "psd/util.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <set>
+
+namespace psd {
+namespace {
+
+constexpr std::uint32_t kFileOwnerBase = 1000;
+
+struct EccScan {
+    std::size_t failures = 0;
+    std::vector<std::uint32_t> bad_lbas;
+    bool subheader_mismatch = false;
+};
+
+Result<void> write_out(std::ofstream& out, std::span<const std::uint8_t> data) {
+    std::vector<char> raw(data.size());
+    if (!data.empty()) {
+        std::memcpy(raw.data(), data.data(), data.size());
+        out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+        if (!out) {
+            return Error{"failed while writing extracted bytes"};
+        }
+    }
+    return {};
+}
+
+Result<std::ofstream> open_out(const std::filesystem::path& path) {
+    if (path.has_parent_path()) {
+        std::error_code error;
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error) {
+            return Error{"failed to create " + path.parent_path().string()};
+        }
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return Error{"failed to create " + path.string()};
+    }
+    return out;
+}
+
+std::uint32_t extent_sector_count(const DiscImage& disc, const IsoDirectoryRecord& record);
+
+std::uint32_t occupied_sectors(const IsoDirectoryRecord& record) {
+    const auto blocks = div_ceil_u32(record.data_length, 2048U);
+    if (record.file_unit_size == 0 || blocks == 0) {
+        return blocks;
+    }
+    const auto unit = static_cast<std::uint32_t>(record.file_unit_size);
+    const auto units = div_ceil_u32(blocks, unit);
+    auto last = blocks % unit;
+    if (last == 0) {
+        last = unit;
+    }
+    return ((units - 1U) * (unit + record.interleave_gap)) + last;
+}
+
+std::uint32_t extent_sector_count(const DiscImage& disc, const IsoDirectoryRecord& record) {
+    if (!disc.is_raw_2352() || record.file_unit_size == 0) {
+        return div_ceil_u32(record.data_length, 2048U);
+    }
+    return occupied_sectors(record);
+}
+
+Result<std::vector<SubheaderSpec>> read_subheaders(const DiscImage& disc, std::uint32_t lba, std::uint32_t count) {
+    std::vector<SubheaderSpec> subheaders(count);
+    if (!disc.is_raw_2352() || count == 0) {
+        return subheaders;
+    }
+    for (std::uint32_t index = 0; index < count; ++index) {
+        std::array<std::uint8_t, kRawSectorSize> sector{};
+        PSD_TRY(disc.read_raw_sector(lba + index, sector));
+        if (sector[15] == 2) {
+            subheaders[index] = SubheaderSpec{sector[16], sector[17], sector[18], sector[19]};
+        }
+    }
+    return subheaders;
+}
+
+Result<void> mark_range(std::vector<std::uint32_t>& owner,
+                        std::uint32_t start,
+                        std::uint32_t count,
+                        std::uint32_t id,
+                        std::string_view label) {
+    if (count == 0) {
+        return {};
+    }
+    if (static_cast<std::uint64_t>(start) + count > owner.size()) {
+        return Error{std::string(label) + " extends past the data track at LBA " + std::to_string(start)};
+    }
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto current = owner[start + index];
+        if (current != 0 && current != id) {
+            return Error{std::string(label) + " overlaps another disc region at LBA " + std::to_string(start + index)};
+        }
+        owner[start + index] = id;
+    }
+    return {};
+}
+
+Result<EccScan> scan_ecc(const DiscImage& disc, bool strict) {
+    EccScan scan;
+    if (!disc.is_raw_2352()) {
+        return scan;
+    }
+    for (std::uint32_t lba = 0; lba < disc.data_track_sector_count(); ++lba) {
+        std::array<std::uint8_t, kRawSectorSize> sector{};
+        PSD_TRY(disc.read_raw_sector(lba, sector));
+        const auto verified = verify_sector_edc_ecc(sector);
+        const bool bad = !verified.sync_ok || !verified.edc_ok || (verified.ecc_applicable && !verified.ecc_ok) ||
+                         (strict && verified.mode == 2 && !verified.subheader_consistent);
+        if (strict && verified.mode == 2 && !verified.subheader_consistent) {
+            scan.subheader_mismatch = true;
+        }
+        if (bad) {
+            ++scan.failures;
+            if (scan.bad_lbas.size() < 32) {
+                scan.bad_lbas.push_back(lba);
+            }
+        }
+    }
+    return scan;
+}
+
+DiscSummary summary_from(const DiscManifest& manifest, const EccScan& scan) {
+    DiscSummary summary;
+    summary.volume_id = manifest.pvd.volume_id;
+    summary.source_format = manifest.source_format;
+    summary.data_sectors = manifest.total_data_sectors;
+    summary.track_count = manifest.tracks.size();
+    summary.boot_path = manifest.boot.boot_path;
+    summary.has_tcb = manifest.boot.tcb.has_value();
+    summary.has_event = manifest.boot.event.has_value();
+    summary.has_stack = manifest.boot.stack.has_value();
+    summary.tcb = manifest.boot.tcb.value_or(0);
+    summary.event = manifest.boot.event.value_or(0);
+    summary.stack = manifest.boot.stack.value_or(0);
+    summary.has_exe = manifest.boot.has_exe;
+    summary.exe = manifest.boot.exe;
+    for (const auto& file : manifest.files) {
+        if (!file.alias_of.empty()) {
+            continue;
+        }
+        if (file.extraction_mode == "raw_2352") {
+            ++summary.raw_files;
+        } else {
+            ++summary.form1_files;
+        }
+    }
+    summary.ecc_failures = scan.failures;
+    summary.bad_lbas = scan.bad_lbas;
+    return summary;
+}
+
+bool wants_raw(const IsoDirectoryRecord& record) {
+    if (record.file_unit_size != 0 || record.interleave_gap != 0) {
+        return true;
+    }
+    if (!record.xa_present) {
+        return false;
+    }
+    const auto attributes = record.xa_attributes;
+    return (attributes & (kXaAttributeForm2 | kXaAttributeInterleaved | kXaAttributeCdda)) != 0;
+}
+
+Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volume, const std::filesystem::path* output) {
+    if (volume.volume_space_size > disc.data_track_sector_count()) {
+        return Error{"ISO volume space size exceeds the data track"};
+    }
+    DiscManifest manifest;
+    manifest.source_format = disc.source_format();
+    manifest.total_data_sectors = disc.data_track_sector_count();
+    manifest.raw_2352 = disc.is_raw_2352();
+    manifest.sector_mode = disc.is_raw_2352() ? 2 : 0;
+    manifest.system_area_file = "system_area.bin";
+    manifest.volume_descriptors_file = "meta/volume_descriptors.bin";
+    manifest.l_path_table_file = "meta/l_path_table.bin";
+    manifest.m_path_table_file = "meta/m_path_table.bin";
+    manifest.l_path_table_lba = volume.l_path_table_lba;
+    manifest.m_path_table_lba = volume.m_path_table_lba;
+    manifest.l_path_table_size = volume.path_table_size;
+    manifest.m_path_table_size = volume.path_table_size;
+    manifest.volume_descriptor_lbas = volume.volume_descriptor_lbas;
+    manifest.pvd.system_id = volume.system_id;
+    manifest.pvd.volume_id = volume.volume_id;
+    manifest.pvd.volume_set_id = volume.volume_set_id;
+    manifest.pvd.publisher_id = volume.publisher_id;
+    manifest.pvd.preparer_id = volume.preparer_id;
+    manifest.pvd.application_id = volume.application_id;
+    manifest.pvd.copyright_file_id = volume.copyright_file_id;
+    manifest.pvd.abstract_file_id = volume.abstract_file_id;
+    manifest.pvd.bibliographic_file_id = volume.bibliographic_file_id;
+    manifest.pvd.creation_date = volume.creation_date.size() > 16 ? volume.creation_date.substr(0, 16)
+                                                                  : volume.creation_date;
+    manifest.pvd.modification_date = volume.modification_date.size() > 16 ? volume.modification_date.substr(0, 16)
+                                                                         : volume.modification_date;
+    manifest.pvd.expiration_date = volume.expiration_date.size() > 16 ? volume.expiration_date.substr(0, 16)
+                                                                     : volume.expiration_date;
+    manifest.pvd.effective_date = volume.effective_date.size() > 16 ? volume.effective_date.substr(0, 16)
+                                                                   : volume.effective_date;
+    manifest.pvd.volume_space_size = volume.volume_space_size;
+    manifest.pvd.volume_set_size = volume.volume_set_size;
+    manifest.pvd.volume_sequence_number = volume.volume_sequence_number;
+    manifest.pvd.logical_block_size = volume.logical_block_size;
+    manifest.pvd.path_table_size = volume.path_table_size;
+    manifest.pvd.l_path_table_lba = volume.l_path_table_lba;
+    manifest.pvd.optional_l_path_table_lba = volume.optional_l_path_table_lba;
+    manifest.pvd.m_path_table_lba = volume.m_path_table_lba;
+    manifest.pvd.optional_m_path_table_lba = volume.optional_m_path_table_lba;
+    manifest.pvd.file_structure_version = volume.file_structure_version;
+    manifest.pvd.cd_xa = volume.cd_xa;
+    manifest.pvd.pvd_lba = volume.pvd_lba;
+    manifest.pvd.vdst_lba = volume.vdst_lba;
+    if (disc.is_raw_2352()) {
+        std::array<std::uint8_t, kRawSectorSize> pvd_sector{};
+        PSD_TRY(disc.read_raw_sector(volume.pvd_lba, pvd_sector));
+        manifest.sector_mode = pvd_sector[15];
+    } else {
+        manifest.sector_mode = 0;
+    }
+    PSD_TRY_ASSIGN(data_hash, disc.hash_data_track());
+    manifest.original_disc_sha256 = data_hash;
+
+    for (const auto& track : disc.tracks()) {
+        ManifestTrack out;
+        out.number = static_cast<std::uint32_t>(track.cue.number);
+        out.type = track.cue.type;
+        out.sector_size = track.cue.sector_size;
+        out.sector_count = track.cue.sector_count;
+        out.pregap_sectors = track.cue.pregap_sectors;
+        out.index00 = track.cue.index00_msf;
+        out.index01 = track.cue.index01_msf;
+        out.file_group = track.cue.file_index;
+        out.is_data = track.data_track;
+        if (!track.data_track) {
+            out.host_file = std::string("tracks/track_") + (out.number < 10U ? "0" : "") + std::to_string(out.number) + ".bin";
+        } else if (track.cue.pregap_sectors > 0) {
+            out.pregap_file =
+                std::string("tracks/track_") + (out.number < 10U ? "0" : "") + std::to_string(out.number) + "_pregap.bin";
+        }
+        PSD_TRY_ASSIGN(hash, disc.hash_track(out.number));
+        out.sha256 = hash;
+        manifest.tracks.push_back(std::move(out));
+    }
+
+    PSD_TRY_ASSIGN(vd_subs, read_subheaders(disc, volume.volume_descriptor_lbas.empty() ? 16 : volume.volume_descriptor_lbas.front(),
+                                            static_cast<std::uint32_t>(volume.volume_descriptor_lbas.size())));
+    if (volume.volume_descriptor_lbas.size() > 1) {
+        std::vector<SubheaderSpec> actual;
+        for (const auto lba : volume.volume_descriptor_lbas) {
+            PSD_TRY_ASSIGN(one, read_subheaders(disc, lba, 1));
+            actual.push_back(one.empty() ? SubheaderSpec{} : one.front());
+        }
+        manifest.volume_descriptor_subheaders = std::move(actual);
+    } else {
+        manifest.volume_descriptor_subheaders = std::move(vd_subs);
+    }
+    if (volume.path_table_size > 0) {
+        PSD_TRY_ASSIGN(lsubs, read_subheaders(disc, volume.l_path_table_lba, div_ceil_u32(volume.path_table_size, 2048U)));
+        PSD_TRY_ASSIGN(msubs, read_subheaders(disc, volume.m_path_table_lba, div_ceil_u32(volume.path_table_size, 2048U)));
+        manifest.l_path_subheaders = std::move(lsubs);
+        manifest.m_path_subheaders = std::move(msubs);
+    }
+
+    std::vector<std::uint32_t> owner(manifest.total_data_sectors, 0);
+    const auto system_count = std::min<std::uint32_t>(16, manifest.total_data_sectors);
+    PSD_TRY(mark_range(owner, 0, system_count, 1, "system area"));
+    for (const auto lba : volume.volume_descriptor_lbas) {
+        PSD_TRY(mark_range(owner, lba, 1, 2, "volume descriptor"));
+    }
+    if (volume.path_table_size > 0) {
+        const auto path_sectors = div_ceil_u32(volume.path_table_size, 2048U);
+        PSD_TRY(mark_range(owner, volume.l_path_table_lba, path_sectors, 3, "L path table"));
+        if (volume.m_path_table_lba != volume.l_path_table_lba) {
+            PSD_TRY(mark_range(owner, volume.m_path_table_lba, path_sectors, 3, "M path table"));
+        }
+    }
+
+    for (std::size_t directory_index = 0; directory_index < volume.directories.size(); ++directory_index) {
+        const auto& directory = volume.directories[directory_index];
+        ManifestDirectory out;
+        out.path = directory.path;
+        out.lba = directory.lba;
+        out.size = directory.data_length;
+        out.raw_file = "meta/dir_" + std::to_string(directory_index) + ".bin";
+        const auto sectors = div_ceil_u32(directory.data_length, 2048U);
+        PSD_TRY(mark_range(owner, directory.lba, sectors, 4, "directory " + directory.path));
+        PSD_TRY_ASSIGN(subs, read_subheaders(disc, directory.lba, sectors));
+        out.subheaders = std::move(subs);
+        for (const auto& record : directory.records) {
+            ManifestDirEntry entry;
+            entry.raw_identifier = record.file_identifier;
+            entry.extent_lba = record.extent_lba;
+            entry.data_length = record.data_length;
+            entry.timestamp = record.timestamp;
+            entry.flags = record.flags;
+            entry.file_unit_size = record.file_unit_size;
+            entry.interleave_gap = record.interleave_gap;
+            entry.volume_sequence = record.volume_sequence;
+            entry.ext_attr_length = record.ext_attr_length;
+            entry.system_use_hex = to_hex(record.system_use);
+            entry.record_offset = record.record_offset;
+            entry.xa_present = record.xa_present;
+            entry.xa_group = record.xa_group;
+            entry.xa_user = record.xa_user;
+            entry.xa_attributes = record.xa_attributes;
+            entry.xa_file_number = record.xa_file_number;
+            out.entries.push_back(std::move(entry));
+        }
+        manifest.directories.push_back(std::move(out));
+    }
+
+    std::set<std::string> used_hosts;
+    for (std::size_t directory_index = 0; directory_index < volume.directories.size(); ++directory_index) {
+        const auto& directory = volume.directories[directory_index];
+        for (std::size_t record_index = 0; record_index < directory.records.size(); ++record_index) {
+            const auto& record = directory.records[record_index];
+            if (record.is_directory()) {
+                if ((record.flags & 0x80U) != 0U) {
+                    return Error{"multi-extent directories are not supported"};
+                }
+                continue;
+            }
+            std::vector<const IsoDirectoryRecord*> extents;
+            extents.push_back(&record);
+            while ((extents.back()->flags & 0x80U) != 0U) {
+                ++record_index;
+                if (record_index >= directory.records.size()) {
+                    return Error{"multi-extent file " + record.normalized_name() + " is missing its final record"};
+                }
+                extents.push_back(&directory.records[record_index]);
+            }
+            const auto& primary = *extents.front();
+            const auto name = primary.normalized_name();
+            const auto iso_path = directory.path.empty() ? name : directory.path + "/" + name;
+            PSD_TRY_ASSIGN(host_path, sanitize_iso_path(iso_path));
+            if (!used_hosts.insert(host_path).second) {
+                return Error{"two files sanitize to the same host path " + host_path};
+            }
+            ManifestFile file;
+            file.iso_path = iso_path;
+            file.raw_identifier = primary.file_identifier;
+            file.host_path = host_path;
+            file.lba = primary.extent_lba;
+            file.flags = primary.flags;
+            file.file_unit_size = primary.file_unit_size;
+            file.interleave_gap = primary.interleave_gap;
+            file.timestamp = primary.timestamp;
+            file.xa_present = primary.xa_present;
+            file.xa_group = primary.xa_group;
+            file.xa_user = primary.xa_user;
+            file.xa_attributes = primary.xa_attributes;
+            file.xa_file_number = primary.xa_file_number;
+            file.directory_index = static_cast<std::uint32_t>(directory_index);
+            file.record_offset = primary.record_offset;
+            file.sector_mode = manifest.sector_mode;
+            bool raw = disc.is_raw_2352() && wants_raw(primary);
+            std::uint32_t logical = 0;
+            std::uint32_t sectors = 0;
+            for (const auto* extent : extents) {
+                ManifestExtent stored;
+                stored.lba = extent->extent_lba;
+                stored.data_length = extent->data_length;
+                stored.sector_count = extent_sector_count(disc, *extent);
+                stored.directory_index = static_cast<std::uint32_t>(directory_index);
+                stored.record_offset = extent->record_offset;
+                logical += extent->data_length;
+                sectors += stored.sector_count;
+                if (disc.is_raw_2352() && wants_raw(*extent)) {
+                    raw = true;
+                }
+                file.extents.push_back(std::move(stored));
+            }
+            file.size = logical;
+            file.sector_count = sectors;
+            if (disc.is_raw_2352()) {
+                std::vector<SubheaderSpec> subs;
+                for (const auto& extent : file.extents) {
+                    PSD_TRY_ASSIGN(extent_subs, read_subheaders(disc, extent.lba, extent.sector_count));
+                    for (const auto& sub : extent_subs) {
+                        if ((sub.submode & (kSubmodeForm2 | kSubmodeAudio)) != 0) {
+                            raw = true;
+                        }
+                        subs.push_back(sub);
+                    }
+                }
+                if (!subs.empty()) {
+                    file.file_num = subs.front().file_num;
+                    file.channel = subs.front().channel;
+                    file.coding_info = subs.front().coding_info;
+                    file.submode_body = subs.front().submode;
+                    file.submode_last = subs.back().submode;
+                    for (std::uint32_t index = 0; index < subs.size(); ++index) {
+                        const auto expected = index + 1U == subs.size() ? file.submode_last : file.submode_body;
+                        const auto& sub = subs[index];
+                        if (sub.file_num != file.file_num || sub.channel != file.channel || sub.coding_info != file.coding_info ||
+                            sub.submode != expected) {
+                            file.has_nonstandard_subheaders = true;
+                            file.overrides.push_back(SubheaderOverride{index, sub});
+                        }
+                    }
+                }
+            }
+            file.extraction_mode = raw ? "raw_2352" : "data_2048";
+            bool alias = false;
+            if (!file.extents.empty() && file.extents.front().sector_count > 0 &&
+                file.extents.front().lba < owner.size() && owner[file.extents.front().lba] >= kFileOwnerBase) {
+                const auto prior_index = owner[file.extents.front().lba] - kFileOwnerBase;
+                const auto& prior = manifest.files[prior_index];
+                alias = prior.extents.size() == file.extents.size();
+                if (alias) {
+                    for (std::size_t index = 0; index < file.extents.size(); ++index) {
+                        if (prior.extents[index].lba != file.extents[index].lba ||
+                            prior.extents[index].sector_count != file.extents[index].sector_count ||
+                            prior.extents[index].data_length != file.extents[index].data_length) {
+                            alias = false;
+                        }
+                    }
+                }
+                if (alias) {
+                    file.alias_of = prior.host_path;
+                    file.sha256 = prior.sha256;
+                    file.extraction_mode = prior.extraction_mode;
+                    file.tail_hex = prior.tail_hex;
+                }
+            }
+            if (!alias) {
+                for (const auto& extent : file.extents) {
+                    PSD_TRY(mark_range(owner, extent.lba, extent.sector_count, kFileOwnerBase + static_cast<std::uint32_t>(manifest.files.size()),
+                                       iso_path));
+                }
+            }
+            manifest.files.push_back(std::move(file));
+        }
+    }
+
+    if (output != nullptr) {
+        for (std::size_t index = 0; index < manifest.files.size(); ++index) {
+            auto& file = manifest.files[index];
+            if (!file.alias_of.empty()) {
+                continue;
+            }
+            const auto destination = *output / file.host_path;
+            PSD_TRY_ASSIGN(stream, open_out(destination));
+            Sha256Stream hasher;
+            for (auto& extent : file.extents) {
+                if (file.extraction_mode == "raw_2352") {
+                    for (std::uint32_t sector_index = 0; sector_index < extent.sector_count; ++sector_index) {
+                        std::array<std::uint8_t, kRawSectorSize> sector{};
+                        PSD_TRY(disc.read_raw_sector(extent.lba + sector_index, sector));
+                        PSD_TRY(write_out(stream, sector));
+                        hasher.update(sector);
+                    }
+                } else if (extent.sector_count > 0) {
+                    PSD_TRY_ASSIGN(bytes, disc.read_user_bytes(extent.lba, extent.sector_count * 2048U));
+                    if (bytes.size() < extent.data_length) {
+                        return Error{"file " + file.iso_path + " is shorter than its directory length"};
+                    }
+                    const auto logical = std::span<const std::uint8_t>(bytes.data(), extent.data_length);
+                    const auto tail = std::span<const std::uint8_t>(bytes.data() + extent.data_length, bytes.size() - extent.data_length);
+                    PSD_TRY(write_out(stream, logical));
+                    hasher.update(logical);
+                    const auto nonzero = std::any_of(tail.begin(), tail.end(), [](std::uint8_t byte) { return byte != 0; });
+                    if (nonzero) {
+                        extent.tail_hex = to_hex(tail);
+                        if (file.extents.size() == 1) {
+                            file.tail_hex = extent.tail_hex;
+                        }
+                    }
+                }
+            }
+            file.sha256 = hasher.finish();
+        }
+        for (auto& file : manifest.files) {
+            if (file.alias_of.empty()) {
+                continue;
+            }
+            for (const auto& primary : manifest.files) {
+                if (primary.alias_of.empty() && primary.host_path == file.alias_of) {
+                    file.sha256 = primary.sha256;
+                    file.tail_hex = primary.tail_hex;
+                    file.extraction_mode = primary.extraction_mode;
+                    break;
+                }
+            }
+        }
+
+        {
+            std::vector<std::uint8_t> system;
+            if (disc.is_raw_2352()) {
+                system.resize(static_cast<std::size_t>(system_count) * kRawSectorSize);
+                for (std::uint32_t lba = 0; lba < system_count; ++lba) {
+                    std::array<std::uint8_t, kRawSectorSize> sector{};
+                    PSD_TRY(disc.read_raw_sector(lba, sector));
+                    std::memcpy(system.data() + (static_cast<std::size_t>(lba) * kRawSectorSize), sector.data(), sector.size());
+                }
+            } else {
+                PSD_TRY_ASSIGN(bytes, disc.read_user_bytes(0, system_count * 2048U));
+                system = std::move(bytes);
+            }
+            PSD_TRY(write_binary_file(*output / manifest.system_area_file, system));
+        }
+        {
+            std::vector<std::uint8_t> descriptors;
+            for (const auto& descriptor : volume.volume_descriptors) {
+                descriptors.insert(descriptors.end(), descriptor.begin(), descriptor.end());
+            }
+            PSD_TRY(write_binary_file(*output / manifest.volume_descriptors_file, descriptors));
+            PSD_TRY(write_binary_file(*output / manifest.l_path_table_file, volume.l_path_table));
+            PSD_TRY(write_binary_file(*output / manifest.m_path_table_file, volume.m_path_table));
+        }
+        for (std::size_t index = 0; index < manifest.directories.size(); ++index) {
+            PSD_TRY(write_binary_file(*output / manifest.directories[index].raw_file, volume.directories[index].raw_bytes));
+        }
+        for (const auto& track : manifest.tracks) {
+            if (!track.host_file.empty()) {
+                PSD_TRY(disc.copy_track_bytes(track.number, *output / track.host_file));
+            }
+            if (!track.pregap_file.empty()) {
+                const auto bytes = static_cast<std::size_t>(track.pregap_sectors) * track.sector_size;
+                std::vector<std::uint8_t> pregap(bytes);
+                PSD_TRY(disc.read_track_bytes(track.number, 0, pregap));
+                PSD_TRY(write_binary_file(*output / track.pregap_file, pregap));
+            }
+        }
+    }
+
+    std::uint32_t cursor = 0;
+    while (cursor < owner.size()) {
+        if (owner[cursor] != 0) {
+            ++cursor;
+            continue;
+        }
+        const auto start = cursor;
+        while (cursor < owner.size() && owner[cursor] == 0) {
+            ++cursor;
+        }
+        std::uint32_t run = start;
+        while (run < cursor) {
+            std::string kind = "raw_blob";
+            SubheaderSpec subheader;
+            std::uint8_t mode = manifest.sector_mode == 0 ? 0 : 2;
+            if (disc.is_raw_2352()) {
+                std::array<std::uint8_t, kRawSectorSize> sector{};
+                PSD_TRY(disc.read_raw_sector(run, sector));
+                mode = sector[15];
+                if (mode == 2) {
+                    subheader = SubheaderSpec{sector[16], sector[17], sector[18], sector[19]};
+                    std::array<std::uint8_t, kUserDataForm2Size> zeros2{};
+                    const XaSubheader xa{subheader.file_num, subheader.channel, subheader.submode, subheader.coding_info};
+                    if (encode_mode2_form2_sector(run, xa, zeros2, false) == sector) {
+                        kind = "zero_form2_no_edc";
+                    } else if (encode_mode2_form2_sector(run, xa, zeros2, true) == sector) {
+                        kind = "zero_form2_edc";
+                    } else {
+                        std::array<std::uint8_t, kUserDataForm1Size> zeros1{};
+                        if (encode_mode2_form1_sector(run, xa, zeros1) == sector) {
+                            kind = "zero_form1";
+                        }
+                    }
+                } else if (mode == 1) {
+                    std::array<std::uint8_t, kUserDataForm1Size> zeros{};
+                    if (encode_mode1_sector(run, zeros) == sector) {
+                        kind = "zero_mode1";
+                    }
+                }
+            } else {
+                PSD_TRY_ASSIGN(bytes, disc.read_user_bytes(run, 2048));
+                if (std::all_of(bytes.begin(), bytes.end(), [](std::uint8_t byte) { return byte == 0; })) {
+                    kind = "zero_2048";
+                }
+            }
+            std::uint32_t end = run + 1;
+            while (end < cursor) {
+                SubheaderSpec next_sub;
+                std::uint8_t next_mode = mode;
+                if (disc.is_raw_2352()) {
+                    std::array<std::uint8_t, kRawSectorSize> sector{};
+                    PSD_TRY(disc.read_raw_sector(end, sector));
+                    next_mode = sector[15];
+                    if (next_mode == 2) {
+                        next_sub = SubheaderSpec{sector[16], sector[17], sector[18], sector[19]};
+                    }
+                    if (kind == "zero_form2_no_edc" || kind == "zero_form2_edc" || kind == "zero_form1" || kind == "zero_mode1") {
+                        std::array<std::uint8_t, kRawSectorSize> expected{};
+                        if (kind == "zero_form2_no_edc" || kind == "zero_form2_edc") {
+                            std::array<std::uint8_t, kUserDataForm2Size> zeros{};
+                            const XaSubheader xa{subheader.file_num, subheader.channel, subheader.submode, subheader.coding_info};
+                            expected = encode_mode2_form2_sector(end, xa, zeros, kind == "zero_form2_edc");
+                        } else if (kind == "zero_form1") {
+                            std::array<std::uint8_t, kUserDataForm1Size> zeros{};
+                            const XaSubheader xa{subheader.file_num, subheader.channel, subheader.submode, subheader.coding_info};
+                            expected = encode_mode2_form1_sector(end, xa, zeros);
+                        } else {
+                            std::array<std::uint8_t, kUserDataForm1Size> zeros{};
+                            expected = encode_mode1_sector(end, zeros);
+                        }
+                        if (expected == sector && next_sub == subheader && next_mode == mode) {
+                            ++end;
+                            continue;
+                        }
+                    } else if (kind == "raw_blob" && next_mode == mode) {
+                        bool patterned = false;
+                        if (next_mode == 2) {
+                            std::array<std::uint8_t, kUserDataForm2Size> zeros2{};
+                            const XaSubheader xa{next_sub.file_num, next_sub.channel, next_sub.submode, next_sub.coding_info};
+                            patterned = encode_mode2_form2_sector(end, xa, zeros2, false) == sector ||
+                                        encode_mode2_form2_sector(end, xa, zeros2, true) == sector;
+                            std::array<std::uint8_t, kUserDataForm1Size> zeros1{};
+                            patterned = patterned || encode_mode2_form1_sector(end, xa, zeros1) == sector;
+                        }
+                        if (!patterned) {
+                            ++end;
+                            continue;
+                        }
+                    }
+                } else if (kind == "zero_2048") {
+                    PSD_TRY_ASSIGN(bytes, disc.read_user_bytes(end, 2048));
+                    if (std::all_of(bytes.begin(), bytes.end(), [](std::uint8_t byte) { return byte == 0; })) {
+                        ++end;
+                        continue;
+                    }
+                } else if (kind == "raw_blob") {
+                    PSD_TRY_ASSIGN(bytes, disc.read_user_bytes(end, 2048));
+                    if (!std::all_of(bytes.begin(), bytes.end(), [](std::uint8_t byte) { return byte == 0; })) {
+                        ++end;
+                        continue;
+                    }
+                }
+                break;
+            }
+            ManifestGap gap;
+            gap.start_lba = run;
+            gap.count = end - run;
+            gap.kind = kind;
+            gap.subheader = subheader;
+            gap.sector_mode = mode;
+            if (kind == "raw_blob") {
+                gap.file = "unreferenced/lba_" + std::to_string(gap.start_lba) + "_" + std::to_string(gap.count) + ".bin";
+                if (output != nullptr) {
+                    std::vector<std::uint8_t> blob;
+                    const auto sector_size = disc.is_raw_2352() ? kRawSectorSize : kUserDataForm1Size;
+                    blob.resize(static_cast<std::size_t>(gap.count) * sector_size);
+                    for (std::uint32_t index = 0; index < gap.count; ++index) {
+                        if (disc.is_raw_2352()) {
+                            std::array<std::uint8_t, kRawSectorSize> sector{};
+                            PSD_TRY(disc.read_raw_sector(gap.start_lba + index, sector));
+                            std::memcpy(blob.data() + (static_cast<std::size_t>(index) * sector_size), sector.data(), sector.size());
+                        } else {
+                            PSD_TRY_ASSIGN(bytes, disc.read_user_bytes(gap.start_lba + index, 2048));
+                            std::memcpy(blob.data() + (static_cast<std::size_t>(index) * sector_size), bytes.data(), bytes.size());
+                        }
+                    }
+                    PSD_TRY(write_binary_file(*output / gap.file, blob));
+                }
+            }
+            manifest.gaps.push_back(std::move(gap));
+            run = end;
+        }
+    }
+    std::uint64_t gap_sectors = 0;
+    for (const auto& gap : manifest.gaps) {
+        gap_sectors += gap.count;
+    }
+    std::uint32_t owned = 0;
+    for (const auto id : owner) {
+        if (id != 0) {
+            ++owned;
+        }
+    }
+    if (owned + gap_sectors != owner.size()) {
+        return Error{"extracted regions do not cover every data sector"};
+    }
+    return manifest;
+}
+
+}  // namespace
+
+Result<DiscSummary> inspect_disc(const std::filesystem::path& input, bool verify_ecc) {
+    PSD_TRY_ASSIGN(disc, DiscImage::open(input));
+    EccScan scan;
+    if (verify_ecc) {
+        PSD_TRY_ASSIGN(found, scan_ecc(disc, false));
+        scan = std::move(found);
+    }
+    PSD_TRY_ASSIGN(volume, parse_iso9660(disc));
+    PSD_TRY_ASSIGN(manifest, build_manifest(disc, volume, nullptr));
+    for (const auto& file : manifest.files) {
+        if (!iequals(file.iso_path, "SYSTEM.CNF")) {
+            continue;
+        }
+        std::uint32_t length = 0;
+        for (const auto& extent : file.extents) {
+            length += extent.data_length;
+        }
+        if (file.extents.empty() || file.extraction_mode != "data_2048") {
+            break;
+        }
+        PSD_TRY_ASSIGN(bytes, disc.read_user_bytes(file.lba, length));
+        if (bytes.size() > length) {
+            bytes.resize(length);
+        }
+        const std::string text(bytes.begin(), bytes.end());
+        PSD_TRY_ASSIGN(cnf, parse_system_cnf(text));
+        manifest.boot.boot_raw = cnf.boot_raw;
+        manifest.boot.boot_path = cnf.boot_path;
+        manifest.boot.tcb = cnf.tcb;
+        manifest.boot.event = cnf.event;
+        manifest.boot.stack = cnf.stack;
+        manifest.boot.extra = cnf.extra;
+        break;
+    }
+    if (!manifest.boot.boot_path.empty()) {
+        for (const auto& file : manifest.files) {
+            if (!iequals(file.iso_path, manifest.boot.boot_path) || file.extraction_mode != "data_2048") {
+                continue;
+            }
+            PSD_TRY_ASSIGN(bytes, disc.read_user_bytes(file.lba, file.size));
+            if (bytes.size() > file.size) {
+                bytes.resize(file.size);
+            }
+            auto parsed = parse_psx_exe_header(bytes);
+            if (parsed) {
+                manifest.boot.has_exe = true;
+                manifest.boot.exe = std::move(parsed.value());
+                manifest.boot.exe_sha256 = file.sha256;
+                manifest.boot.exe_iso_path = file.iso_path;
+            }
+            break;
+        }
+    }
+    return summary_from(manifest, scan);
+}
+
+Result<DiscSummary> extract_disc(const std::filesystem::path& input,
+                                 const std::filesystem::path& output,
+                                 const ExtractOptions& options) {
+    PSD_TRY_ASSIGN(disc, DiscImage::open(input));
+    EccScan scan;
+    if (options.verify_ecc || options.strict) {
+        PSD_TRY_ASSIGN(found, scan_ecc(disc, options.strict));
+        scan = std::move(found);
+        if (options.strict && (scan.failures > 0 || scan.subheader_mismatch)) {
+            return Error{"strict ECC verification failed on " + std::to_string(scan.failures) + " sector(s)"};
+        }
+    }
+    std::error_code error;
+    std::filesystem::create_directories(output, error);
+    if (error) {
+        return Error{"failed to create " + output.string()};
+    }
+    PSD_TRY_ASSIGN(volume, parse_iso9660(disc));
+    PSD_TRY_ASSIGN(manifest, build_manifest(disc, volume, &output));
+    for (const auto& file : manifest.files) {
+        if (!iequals(file.iso_path, "SYSTEM.CNF") || !file.alias_of.empty()) {
+            continue;
+        }
+        PSD_TRY_ASSIGN(bytes, read_binary_file(output / file.host_path));
+        const std::string text(bytes.begin(), bytes.end());
+        PSD_TRY_ASSIGN(cnf, parse_system_cnf(text));
+        manifest.boot.boot_raw = cnf.boot_raw;
+        manifest.boot.boot_path = cnf.boot_path;
+        manifest.boot.tcb = cnf.tcb;
+        manifest.boot.event = cnf.event;
+        manifest.boot.stack = cnf.stack;
+        manifest.boot.extra = cnf.extra;
+        break;
+    }
+    if (!manifest.boot.boot_path.empty()) {
+        for (const auto& file : manifest.files) {
+            if (!iequals(file.iso_path, manifest.boot.boot_path)) {
+                continue;
+            }
+            const auto host = file.alias_of.empty() ? file.host_path : file.alias_of;
+            PSD_TRY_ASSIGN(bytes, read_binary_file(output / host));
+            auto parsed = parse_psx_exe_header(bytes);
+            if (parsed) {
+                manifest.boot.has_exe = true;
+                manifest.boot.exe = std::move(parsed.value());
+                manifest.boot.exe_sha256 = sha256_bytes(bytes);
+                manifest.boot.exe_iso_path = file.iso_path;
+                if (options.emit_splat) {
+                    const auto yaml = format_splat_starter_yaml(manifest.boot.exe, host, manifest.boot.exe_sha256);
+                    std::vector<std::uint8_t> yaml_bytes(yaml.begin(), yaml.end());
+                    PSD_TRY(write_binary_file(output / "splat.yaml", yaml_bytes));
+                }
+            }
+            break;
+        }
+    }
+    PSD_TRY(save_manifest(manifest, output / "disc.json"));
+    return summary_from(manifest, scan);
+}
+
+}  // namespace psd
