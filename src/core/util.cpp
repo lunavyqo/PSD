@@ -2,6 +2,14 @@
 
 #include <cstring>
 #include <fstream>
+#include <string>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -28,6 +36,15 @@ int hex_value(char character) {
     return -1;
 }
 
+std::filesystem::path sibling_path(const std::filesystem::path& path,
+                                  std::string_view first,
+                                  std::string_view numbered,
+                                  unsigned attempt) {
+    auto candidate = path;
+    candidate += attempt == 0U ? std::string(first) : (std::string(numbered) + std::to_string(attempt));
+    return candidate;
+}
+
 bool is_reserved_component(std::string_view component) {
     auto stem = component;
     const auto dot = stem.find('.');
@@ -43,6 +60,31 @@ bool is_reserved_component(std::string_view component) {
         }
     }
     return false;
+}
+
+Result<bool> try_create_new_file(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const auto code = GetLastError();
+        if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) {
+            return false;
+        }
+        return Error{"could not create " + path_to_utf8(path)};
+    }
+    CloseHandle(handle);
+    return true;
+#else
+    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+    if (fd < 0) {
+        if (errno == EEXIST) {
+            return false;
+        }
+        return Error{"could not create " + path_to_utf8(path)};
+    }
+    ::close(fd);
+    return true;
+#endif
 }
 
 }  // namespace
@@ -294,6 +336,32 @@ Result<void> check_manifest_relative_path(std::string_view relative) {
         }
     }
     return flush();
+}
+
+Result<std::filesystem::path> create_unused_file(const std::filesystem::path& path,
+                                                std::string_view first_suffix,
+                                                std::string_view numbered_suffix) {
+    for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
+        const auto candidate = sibling_path(path, first_suffix, numbered_suffix, attempt);
+        PSD_TRY_ASSIGN(created, try_create_new_file(candidate));
+        if (created) {
+            return candidate;
+        }
+    }
+    return Error{"could not reserve a temporary name for " + path.string()};
+}
+
+Result<std::filesystem::path> find_unused_name(const std::filesystem::path& path,
+                                              std::string_view first_suffix,
+                                              std::string_view numbered_suffix) {
+    for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
+        const auto candidate = sibling_path(path, first_suffix, numbered_suffix, attempt);
+        std::error_code error;
+        if (!std::filesystem::exists(candidate, error) && !error) {
+            return candidate;
+        }
+    }
+    return Error{"could not reserve a temporary name for " + path.string()};
 }
 
 std::uint32_t div_ceil_u32(std::uint32_t value, std::uint32_t divisor) {

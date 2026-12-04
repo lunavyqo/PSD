@@ -1,5 +1,7 @@
 #include "psd/manifest.hpp"
 
+#include "psd/util.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <fstream>
@@ -114,7 +116,9 @@ std::optional<std::uint32_t> optional_u32(const Json& json, const char* key) {
 
 }  // namespace
 
-Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::path& path) {
+Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::path& path,
+                           const std::optional<std::filesystem::path>& reserved_temp,
+                           const std::optional<std::filesystem::path>& reserved_backup) {
     try {
         Json root = Json::object();
         root["schema_version"] = manifest.schema_version;
@@ -340,6 +344,12 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
         root["gaps"] = std::move(gaps);
 
         const auto text = root.dump(2) + "\n";
+        {
+            std::error_code error;
+            if (std::filesystem::is_directory(path, error)) {
+                return Error{"refusing to replace directory " + path.string()};
+            }
+        }
         if (path.has_parent_path()) {
             std::error_code error;
             std::filesystem::create_directories(path.parent_path(), error);
@@ -347,32 +357,56 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
                 return Error{"failed to create " + path.parent_path().string()};
             }
         }
-        auto temp = path;
-        temp += ".psd-tmp";
+        std::filesystem::path temp;
+        if (reserved_temp) {
+            temp = *reserved_temp;
+        } else {
+            PSD_TRY_ASSIGN(created, create_unused_file(path, ".psd-tmp", ".psd-tmp-"));
+            temp = std::move(created);
+        }
         {
             std::ofstream out(temp, std::ios::binary | std::ios::trunc);
             if (!out) {
+                std::error_code remove_error;
+                std::filesystem::remove(temp, remove_error);
                 return Error{"failed to write " + temp.string()};
             }
             out << text;
             out.flush();
             if (!out) {
-                std::error_code error;
-                std::filesystem::remove(temp, error);
+                std::error_code remove_error;
+                std::filesystem::remove(temp, remove_error);
                 return Error{"failed while writing " + temp.string()};
             }
         }
         std::error_code error;
-        const auto existed = std::filesystem::exists(path, error);
+        bool existed = false;
         std::filesystem::path backup;
-        if (existed) {
-            for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
-                backup = path;
-                backup += attempt == 0U ? ".psd-newbak" : (".psd-newbak-" + std::to_string(attempt));
-                if (!std::filesystem::exists(backup, error) && !error) {
-                    break;
+        if (reserved_backup) {
+            if (!reserved_backup->empty()) {
+                if (std::filesystem::exists(*reserved_backup, error) && !error) {
+                    std::filesystem::remove(temp, error);
+                    return Error{"could not reserve a temporary name for " + path.string()};
                 }
+                existed = true;
+                backup = *reserved_backup;
             }
+        } else {
+            existed = std::filesystem::exists(path, error);
+            if (error) {
+                std::filesystem::remove(temp, error);
+                return Error{"failed to replace " + path.string()};
+            }
+            if (existed) {
+                auto found = find_unused_name(path, ".psd-newbak", ".psd-newbak-");
+                if (!found.ok()) {
+                    std::filesystem::remove(temp, error);
+                    return found.error();
+                }
+                backup = std::move(found.value());
+            }
+        }
+        if (existed) {
             std::filesystem::rename(path, backup, error);
             if (error) {
                 std::filesystem::remove(temp, error);

@@ -226,7 +226,10 @@ struct DiscManifest {
     std::vector<ManifestGap> gaps;
 };
 
-[[nodiscard]] Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::path& path);
+[[nodiscard]] Result<void> save_manifest(const DiscManifest& manifest,
+                                       const std::filesystem::path& path,
+                                       const std::optional<std::filesystem::path>& reserved_temp = std::nullopt,
+                                       const std::optional<std::filesystem::path>& reserved_backup = std::nullopt);
 [[nodiscard]] Result<DiscManifest> load_manifest(const std::filesystem::path& path);
 
 }  // namespace psd

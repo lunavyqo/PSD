@@ -18,6 +18,12 @@ namespace psd {
 [[nodiscard]] Result<void> write_binary_file(const std::filesystem::path& path, std::span<const std::uint8_t> data);
 [[nodiscard]] std::filesystem::path path_from_utf8(std::string_view text);
 [[nodiscard]] std::string path_to_utf8(const std::filesystem::path& path);
+[[nodiscard]] Result<std::filesystem::path> create_unused_file(const std::filesystem::path& path,
+                                                              std::string_view first_suffix,
+                                                              std::string_view numbered_suffix);
+[[nodiscard]] Result<std::filesystem::path> find_unused_name(const std::filesystem::path& path,
+                                                            std::string_view first_suffix,
+                                                            std::string_view numbered_suffix);
 [[nodiscard]] Result<void> append_binary_file(const std::filesystem::path& path, std::span<const std::uint8_t> data);
 
 [[nodiscard]] std::string trim_copy(std::string_view text);
