@@ -982,7 +982,12 @@ Result<DiscSummary> extract_disc(const std::filesystem::path& input,
                 manifest.boot.exe_sha256 = sha256_bytes(bytes);
                 manifest.boot.exe_iso_path = file.iso_path;
                 if (options.emit_splat) {
-                    const auto yaml = format_splat_starter_yaml(manifest.boot.exe, host, manifest.boot.exe_sha256);
+                    std::string splat_target(host);
+                    if (file.extraction_mode == "raw_2352") {
+                        splat_target = "meta/boot.exe";
+                        PSD_TRY(write_binary_file(output / splat_target, bytes));
+                    }
+                    const auto yaml = format_splat_starter_yaml(manifest.boot.exe, splat_target, manifest.boot.exe_sha256);
                     std::vector<std::uint8_t> yaml_bytes(yaml.begin(), yaml.end());
                     PSD_TRY(write_binary_file(output / "splat.yaml", yaml_bytes));
                 }

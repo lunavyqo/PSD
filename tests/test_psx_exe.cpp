@@ -71,6 +71,11 @@ TEST_CASE("ps-x exe header and splat starter") {
     CHECK(yaml.find("vram: 0x80010000") != std::string::npos);
     CHECK(yaml.find("[0x800, c, main]") != std::string::npos);
     CHECK(yaml.find("# sha256: abc") != std::string::npos);
+    const auto subsegments = yaml.find("subsegments:");
+    const auto code_end = yaml.find("- [0x11C4]");
+    CHECK(subsegments != std::string::npos);
+    CHECK(code_end != std::string::npos);
+    CHECK(subsegments < code_end);
 
     auto junked = bytes;
     junked[0x4C + sizeof("Sony Computer Entertainment Inc. for North America area")] = 0xFF;

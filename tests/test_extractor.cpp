@@ -232,3 +232,29 @@ TEST_CASE("a video submode keeps the sector verbatim") {
     CHECK(extraction_mode(manifest, "README.TXT") == "raw_2352");
     CHECK(extraction_mode(manifest, "SYSTEM.CNF") == "data_2048");
 }
+
+TEST_CASE("splat points at a flat executable when the boot file is raw") {
+    const auto dir = psd::test::make_temp_dir("splat_raw");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto bytes = psd::test::must(psd::read_binary_file(disc.bin_path));
+    bytes[(static_cast<std::size_t>(disc.exe_lba) * psd::kRawSectorSize) + 0x81CU] ^= 0x01U;
+    const auto flipped = dir / "flipped";
+    std::filesystem::create_directories(flipped);
+    std::filesystem::copy_file(disc.cue_path, flipped / disc.cue_path.filename());
+    psd::test::must(psd::write_binary_file(flipped / disc.bin_path.filename(), bytes));
+
+    psd::ExtractOptions options;
+    options.emit_splat = true;
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(flipped / disc.cue_path.filename(), out, options));
+    const auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    CHECK(extraction_mode(manifest, "SLUS_009.99") == "raw_2352");
+    CHECK(std::filesystem::file_size(out / "files" / "SLUS_009.99") == static_cast<std::uintmax_t>(disc.exe_sectors) * 2352U);
+
+    const auto splat = psd::test::must(psd::read_binary_file(out / "splat.yaml"));
+    const auto yaml = std::string(splat.begin(), splat.end());
+    CHECK(yaml.find("target_path: meta/boot.exe") != std::string::npos);
+    const auto flat = psd::test::must(psd::read_binary_file(out / "meta" / "boot.exe"));
+    REQUIRE(flat.size() >= 8);
+    CHECK(std::string(flat.begin(), flat.begin() + 8) == "PS-X EXE");
+}
