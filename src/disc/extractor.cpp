@@ -116,13 +116,11 @@ std::uint8_t effective_sector_mode(const DiscManifest& manifest) {
     return manifest.sector_mode;
 }
 
-Result<bool> encoded_user_matches(const DiscImage& disc,
-                                  std::uint32_t lba,
-                                  std::uint8_t sector_mode,
-                                  SubheaderSpec subheader,
-                                  std::span<const std::uint8_t, kUserDataForm1Size> user) {
-    std::array<std::uint8_t, kRawSectorSize> actual{};
-    PSD_TRY(disc.read_raw_sector(lba, actual));
+bool sector_matches_user(std::uint32_t lba,
+                         std::uint8_t sector_mode,
+                         SubheaderSpec subheader,
+                         std::span<const std::uint8_t, kUserDataForm1Size> user,
+                         const std::array<std::uint8_t, kRawSectorSize>& actual) {
     if (sector_mode == 1) {
         return encode_mode1_sector(lba, user) == actual;
     }
@@ -131,6 +129,16 @@ Result<bool> encoded_user_matches(const DiscImage& disc,
         return encode_mode2_form1_sector(lba, xa, user) == actual;
     }
     return false;
+}
+
+Result<bool> encoded_user_matches(const DiscImage& disc,
+                                  std::uint32_t lba,
+                                  std::uint8_t sector_mode,
+                                  SubheaderSpec subheader,
+                                  std::span<const std::uint8_t, kUserDataForm1Size> user) {
+    std::array<std::uint8_t, kRawSectorSize> actual{};
+    PSD_TRY(disc.read_raw_sector(lba, actual));
+    return sector_matches_user(lba, sector_mode, subheader, user, actual);
 }
 
 Result<bool> rebuilt_region_matches(const DiscImage& disc,
@@ -571,8 +579,7 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                         std::memcpy(user.data(), sector.data() + user_at, user.size());
                         const SubheaderSpec subheader = mode == 2 ? SubheaderSpec{sector[16], sector[17], sector[18], sector[19]}
                                                                   : SubheaderSpec{};
-                        PSD_TRY_ASSIGN(matches, encoded_user_matches(disc, extent.lba + index, mode, subheader, user));
-                        if (!matches) {
+                        if (!sector_matches_user(extent.lba + index, mode, subheader, user, sector)) {
                             raw = true;
                             break;
                         }
