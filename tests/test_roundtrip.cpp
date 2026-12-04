@@ -10,6 +10,7 @@
 
 #include <doctest/doctest.h>
 
+#include <filesystem>
 #include <stdexcept>
 #include <vector>
 
@@ -101,4 +102,37 @@ TEST_CASE("a modified executable keeps its slot, tail, and ecc") {
     CHECK_FALSE(overflow.ok());
     CHECK(overflow.message().find("SLUS_009.99") != std::string::npos);
     CHECK(overflow.message().find("sectors") != std::string::npos);
+}
+
+TEST_CASE("a non-canonical form 1 sector is kept verbatim") {
+    const auto dir = psd::test::make_temp_dir("quirky");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto flipped = dir / "flipped";
+    std::filesystem::create_directories(flipped);
+    std::filesystem::copy_file(disc.cue_path, flipped / disc.cue_path.filename());
+    std::filesystem::copy_file(disc.bin_path, flipped / disc.bin_path.filename());
+    auto bytes = psd::test::must(psd::read_binary_file(flipped / disc.bin_path.filename()));
+    bytes[(static_cast<std::size_t>(disc.readme_lba) * psd::kRawSectorSize) + 0x81CU] ^= 0x01U;
+    psd::test::must(psd::write_binary_file(flipped / disc.bin_path.filename(), bytes));
+
+    psd::ExtractOptions options;
+    psd::test::must(psd::extract_disc(flipped / disc.cue_path.filename(), dir / "out", options));
+    const auto manifest = psd::test::must(psd::load_manifest(dir / "out" / "disc.json"));
+    bool readme_raw = false;
+    bool cnf_cooked = false;
+    for (const auto& file : manifest.files) {
+        if (file.iso_path == "README.TXT") {
+            readme_raw = file.extraction_mode == "raw_2352";
+        }
+        if (file.iso_path == "SYSTEM.CNF") {
+            cnf_cooked = file.extraction_mode == "data_2048";
+        }
+    }
+    CHECK(readme_raw);
+    CHECK(cnf_cooked);
+
+    const auto rebuilt = psd::test::must(psd::build_disc(dir / "out" / "disc.json", dir / "rebuilt"));
+    const auto report = psd::test::must(psd::verify_discs(flipped / disc.cue_path.filename(), rebuilt, 10));
+    CHECK(report.match);
+    CHECK(report.differing_bytes == 0);
 }

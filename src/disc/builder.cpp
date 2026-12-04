@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <span>
 #include <map>
 #include <utility>
 #include <vector>
@@ -138,6 +139,39 @@ Result<void> write_user_bytes(OpenBin& bin,
     return {};
 }
 
+Result<std::filesystem::path> manifest_file(const std::filesystem::path& root, const std::string& relative) {
+    PSD_TRY(check_manifest_relative_path(relative));
+    return root / std::filesystem::path(relative);
+}
+
+Result<void> stream_file_at(std::fstream& stream,
+                            std::uint64_t offset,
+                            const std::filesystem::path& path,
+                            std::uint64_t expected,
+                            std::string_view problem) {
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error) {
+        return Error{"failed to open " + path.string()};
+    }
+    if (static_cast<std::uintmax_t>(size) != expected) {
+        return Error{std::string(problem)};
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return Error{"failed to open " + path.string()};
+    }
+    std::vector<std::uint8_t> buffer(64U * 1024U);
+    std::uint64_t done = 0;
+    while (done < expected) {
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), expected - done));
+        PSD_TRY(read_exact(input, std::span<std::uint8_t>(buffer.data(), count)));
+        PSD_TRY(write_at(stream, offset + done, std::span<const std::uint8_t>(buffer.data(), count)));
+        done += static_cast<std::uint64_t>(count);
+    }
+    return {};
+}
+
 OpenBin* find_group(std::vector<OpenBin>& bins, int group) {
     for (auto& bin : bins) {
         if (bin.group == group) {
@@ -177,7 +211,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         if (!file.alias_of.empty()) {
             continue;
         }
-        const auto path = root / file.host_path;
+        PSD_TRY_ASSIGN(path, manifest_file(root, file.host_path));
         std::error_code error;
         const auto size = std::filesystem::file_size(path, error);
         if (error) {
@@ -189,12 +223,14 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
     std::vector<std::vector<std::uint8_t>> directories;
     directories.reserve(manifest.directories.size());
     for (const auto& directory : manifest.directories) {
-        PSD_TRY_ASSIGN(bytes, read_binary_file(root / directory.raw_file));
+        PSD_TRY_ASSIGN(directory_path, manifest_file(root, directory.raw_file));
+        PSD_TRY_ASSIGN(bytes, read_binary_file(directory_path));
         directories.push_back(std::move(bytes));
     }
 
     for (const auto& file : manifest.files) {
         const auto& key = file.alias_of.empty() ? file.host_path : file.alias_of;
+        PSD_TRY(check_manifest_relative_path(key));
         const auto found = host_sizes.find(key);
         if (found == host_sizes.end()) {
             return Error{"missing extracted file for " + file.iso_path};
@@ -331,7 +367,8 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
     const auto sector_mode = manifest.sector_mode == 0 && manifest.raw_2352 ? static_cast<std::uint8_t>(2) : manifest.sector_mode;
 
     {
-        PSD_TRY_ASSIGN(system, read_binary_file(root / manifest.system_area_file));
+        PSD_TRY_ASSIGN(system_path, manifest_file(root, manifest.system_area_file));
+        PSD_TRY_ASSIGN(system, read_binary_file(system_path));
         const auto system_count = std::min<std::uint32_t>(16U, manifest.total_data_sectors);
         const auto expected = static_cast<std::uint64_t>(system_count) * data_bin->sector_size;
         if (system.size() != expected) {
@@ -340,33 +377,76 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         PSD_TRY(write_at(data_bin->stream, iso_base, system));
     }
     {
-        PSD_TRY_ASSIGN(descriptors, read_binary_file(root / manifest.volume_descriptors_file));
-        if (descriptors.size() != manifest.volume_descriptor_lbas.size() * kUserDataForm1Size ||
-            manifest.volume_descriptor_subheaders.size() != manifest.volume_descriptor_lbas.size()) {
-            return Error{"volume descriptor bytes do not match the manifest"};
-        }
-        for (std::size_t index = 0; index < manifest.volume_descriptor_lbas.size(); ++index) {
-            std::array<std::uint8_t, kUserDataForm1Size> user{};
-            std::memcpy(user.data(), descriptors.data() + (index * kUserDataForm1Size), user.size());
-            PSD_TRY(write_encoded_sector(*data_bin, iso_base, manifest.raw_2352, sector_mode,
-                                         manifest.volume_descriptor_lbas[index], user,
-                                         manifest.volume_descriptor_subheaders[index]));
+        if (!manifest.volume_descriptors_raw_file.empty() && manifest.raw_2352) {
+            PSD_TRY_ASSIGN(raw_path, manifest_file(root, manifest.volume_descriptors_raw_file));
+            const auto expected = static_cast<std::uint64_t>(manifest.volume_descriptor_lbas.size()) * kRawSectorSize;
+            std::error_code error;
+            const auto size = std::filesystem::file_size(raw_path, error);
+            if (error || static_cast<std::uintmax_t>(size) != expected) {
+                return Error{"volume descriptor raw file has the wrong size"};
+            }
+            std::ifstream input(raw_path, std::ios::binary);
+            if (!input) {
+                return Error{"failed to open " + raw_path.string()};
+            }
+            for (const auto lba : manifest.volume_descriptor_lbas) {
+                std::array<std::uint8_t, kRawSectorSize> sector{};
+                PSD_TRY(read_exact(input, sector));
+                const auto offset = iso_base + (static_cast<std::uint64_t>(lba) * data_bin->sector_size);
+                PSD_TRY(write_at(data_bin->stream, offset, sector));
+            }
+        } else {
+            PSD_TRY_ASSIGN(descriptor_path, manifest_file(root, manifest.volume_descriptors_file));
+            PSD_TRY_ASSIGN(descriptors, read_binary_file(descriptor_path));
+            if (descriptors.size() != manifest.volume_descriptor_lbas.size() * kUserDataForm1Size ||
+                manifest.volume_descriptor_subheaders.size() != manifest.volume_descriptor_lbas.size()) {
+                return Error{"volume descriptor bytes do not match the manifest"};
+            }
+            for (std::size_t index = 0; index < manifest.volume_descriptor_lbas.size(); ++index) {
+                std::array<std::uint8_t, kUserDataForm1Size> user{};
+                std::memcpy(user.data(), descriptors.data() + (index * kUserDataForm1Size), user.size());
+                PSD_TRY(write_encoded_sector(*data_bin, iso_base, manifest.raw_2352, sector_mode,
+                                             manifest.volume_descriptor_lbas[index], user,
+                                             manifest.volume_descriptor_subheaders[index]));
+            }
         }
     }
-    if (manifest.l_path_table_size > 0) {
-        PSD_TRY_ASSIGN(table, read_binary_file(root / manifest.l_path_table_file));
+    if (!manifest.l_path_table_raw_file.empty() && manifest.raw_2352) {
+        PSD_TRY_ASSIGN(raw_path, manifest_file(root, manifest.l_path_table_raw_file));
+        const auto sectors = div_ceil_u32(manifest.l_path_table_size, 2048U);
+        PSD_TRY(stream_file_at(data_bin->stream, iso_base + (static_cast<std::uint64_t>(manifest.l_path_table_lba) * data_bin->sector_size),
+                               raw_path, static_cast<std::uint64_t>(sectors) * kRawSectorSize,
+                               "L path table raw file has the wrong size"));
+    } else if (manifest.l_path_table_size > 0) {
+        PSD_TRY_ASSIGN(table_path, manifest_file(root, manifest.l_path_table_file));
+        PSD_TRY_ASSIGN(table, read_binary_file(table_path));
         PSD_TRY(write_user_bytes(*data_bin, iso_base, manifest.raw_2352, sector_mode, manifest.l_path_table_lba, table,
                                  manifest.l_path_subheaders));
     }
-    if (manifest.m_path_table_size > 0) {
-        PSD_TRY_ASSIGN(table, read_binary_file(root / manifest.m_path_table_file));
+    if (!manifest.m_path_table_raw_file.empty() && manifest.raw_2352) {
+        PSD_TRY_ASSIGN(raw_path, manifest_file(root, manifest.m_path_table_raw_file));
+        const auto sectors = div_ceil_u32(manifest.m_path_table_size, 2048U);
+        PSD_TRY(stream_file_at(data_bin->stream, iso_base + (static_cast<std::uint64_t>(manifest.m_path_table_lba) * data_bin->sector_size),
+                               raw_path, static_cast<std::uint64_t>(sectors) * kRawSectorSize,
+                               "M path table raw file has the wrong size"));
+    } else if (manifest.m_path_table_size > 0) {
+        PSD_TRY_ASSIGN(table_path, manifest_file(root, manifest.m_path_table_file));
+        PSD_TRY_ASSIGN(table, read_binary_file(table_path));
         PSD_TRY(write_user_bytes(*data_bin, iso_base, manifest.raw_2352, sector_mode, manifest.m_path_table_lba, table,
                                  manifest.m_path_subheaders));
     }
     for (std::size_t index = 0; index < manifest.directories.size(); ++index) {
         const auto& directory = manifest.directories[index];
-        PSD_TRY(write_user_bytes(*data_bin, iso_base, manifest.raw_2352, sector_mode, directory.lba, directories[index],
-                                 directory.subheaders));
+        if (!directory.verbatim_file.empty() && manifest.raw_2352) {
+            PSD_TRY_ASSIGN(raw_path, manifest_file(root, directory.verbatim_file));
+            const auto sectors = div_ceil_u32(directory.size, 2048U);
+            PSD_TRY(stream_file_at(data_bin->stream, iso_base + (static_cast<std::uint64_t>(directory.lba) * data_bin->sector_size),
+                                   raw_path, static_cast<std::uint64_t>(sectors) * kRawSectorSize,
+                                   "directory raw file has the wrong size"));
+        } else {
+            PSD_TRY(write_user_bytes(*data_bin, iso_base, manifest.raw_2352, sector_mode, directory.lba, directories[index],
+                                     directory.subheaders));
+        }
     }
 
     for (const auto& file : manifest.files) {
@@ -374,9 +454,10 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             continue;
         }
         const auto& key = file.host_path;
-        std::ifstream input(root / key, std::ios::binary);
+        PSD_TRY_ASSIGN(file_path, manifest_file(root, key));
+        std::ifstream input(file_path, std::ios::binary);
         if (!input) {
-            return Error{"failed to open " + (root / key).string()};
+            return Error{"failed to open " + file_path.string()};
         }
         const auto new_size = static_cast<std::uint32_t>(host_sizes.at(key));
         std::uint32_t sector_index = 0;
@@ -425,16 +506,11 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
 
     for (const auto& gap : manifest.gaps) {
         if (gap.kind == "raw_blob") {
-            PSD_TRY_ASSIGN(blob, read_binary_file(root / gap.file));
+            PSD_TRY_ASSIGN(blob_path, manifest_file(root, gap.file));
             const auto bytes_per = manifest.raw_2352 ? kRawSectorSize : kUserDataForm1Size;
-            if (blob.size() != static_cast<std::size_t>(gap.count) * bytes_per) {
-                return Error{"unreferenced blob " + gap.file + " has the wrong size"};
-            }
-            for (std::uint32_t index = 0; index < gap.count; ++index) {
-                const auto offset = iso_base + (static_cast<std::uint64_t>(gap.start_lba + index) * data_bin->sector_size);
-                PSD_TRY(write_at(data_bin->stream, offset,
-                                 std::span<const std::uint8_t>(blob.data() + (static_cast<std::size_t>(index) * bytes_per), bytes_per)));
-            }
+            PSD_TRY(stream_file_at(data_bin->stream, iso_base + (static_cast<std::uint64_t>(gap.start_lba) * data_bin->sector_size),
+                                   blob_path, static_cast<std::uint64_t>(gap.count) * bytes_per,
+                                   "unreferenced blob " + gap.file + " has the wrong size"));
             continue;
         }
         for (std::uint32_t index = 0; index < gap.count; ++index) {
@@ -477,20 +553,16 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             if (track.pregap_sectors == 0) {
                 continue;
             }
-            PSD_TRY_ASSIGN(pregap, read_binary_file(root / track.pregap_file));
+            PSD_TRY_ASSIGN(pregap_path, manifest_file(root, track.pregap_file));
             const auto expected = static_cast<std::uint64_t>(track.pregap_sectors) * track.sector_size;
-            if (pregap.size() != expected) {
-                return Error{"data-track pregap file has the wrong size"};
-            }
-            PSD_TRY(write_at(bin->stream, static_cast<std::uint64_t>(start) * track.sector_size, pregap));
+            PSD_TRY(stream_file_at(bin->stream, static_cast<std::uint64_t>(start) * track.sector_size, pregap_path, expected,
+                                   "data-track pregap file has the wrong size"));
             continue;
         }
-        PSD_TRY_ASSIGN(bytes, read_binary_file(root / track.host_file));
+        PSD_TRY_ASSIGN(track_path, manifest_file(root, track.host_file));
         const auto expected = static_cast<std::uint64_t>(track.sector_count) * track.sector_size;
-        if (bytes.size() != expected) {
-            return Error{"track file " + track.host_file + " has the wrong size"};
-        }
-        PSD_TRY(write_at(bin->stream, static_cast<std::uint64_t>(start) * track.sector_size, bytes));
+        PSD_TRY(stream_file_at(bin->stream, static_cast<std::uint64_t>(start) * track.sector_size, track_path, expected,
+                               "track file " + track.host_file + " has the wrong size"));
     }
 
     for (auto& bin : bins) {
@@ -517,6 +589,8 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         cue.has_index00 = !track.index00.empty();
         cue.index00_msf = track.index00;
         cue.index01_msf = track.index01;
+        cue.pregap_command = track.pregap_command;
+        cue.postgap_command = track.postgap_command;
         bool found = false;
         for (std::size_t index = 0; index < bins.size(); ++index) {
             if (bins[index].group == track.file_group) {
