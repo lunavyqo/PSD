@@ -1,4 +1,8 @@
+#include "psd/binary_io.hpp"
+#include "psd/cdrom_sector.hpp"
+#include "psd/disc_image.hpp"
 #include "psd/extractor.hpp"
+#include "psd/iso9660.hpp"
 #include "psd/manifest.hpp"
 #include "psd/sha256.hpp"
 #include "psd/util.hpp"
@@ -7,8 +11,11 @@
 
 #include <doctest/doctest.h>
 
+#include <cstring>
 #include <fstream>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 TEST_CASE("extractor preserves files, aliases, xa streams, gaps, and splat metadata") {
     const auto dir = psd::test::make_temp_dir("extract");
@@ -95,4 +102,133 @@ TEST_CASE("extractor preserves files, aliases, xa streams, gaps, and splat metad
     const auto rejected = psd::extract_disc(corrupt_dir / "disc.cue", dir / "rejected", options);
     CHECK_FALSE(rejected.ok());
     CHECK(rejected.message().find("strict") != std::string::npos);
+}
+
+std::vector<std::uint8_t> overlap_record(std::uint32_t lba) {
+    psd::BinaryWriter writer;
+    writer.write_u8(0);
+    writer.write_u8(0);
+    writer.write_u32_both(lba);
+    writer.write_u32_both(4);
+    writer.write_u8(96);
+    writer.write_u8(7);
+    writer.write_u8(22);
+    writer.write_u8(13);
+    writer.write_u8(0);
+    writer.write_u8(0);
+    writer.write_u8(0);
+    writer.write_u8(0);
+    writer.write_u8(0);
+    writer.write_u8(0);
+    writer.write_u16_both(1);
+    const std::uint8_t name[] = {'O', 'V', 'E', 'R', 'L', 'A', 'P', '.', ';', '1'};
+    writer.write_u8(static_cast<std::uint8_t>(sizeof(name)));
+    writer.write_bytes(name);
+    writer.write_u16_be(0);
+    writer.write_u16_be(0);
+    writer.write_u16_be(0x0D55);
+    writer.write_u8(static_cast<std::uint8_t>('X'));
+    writer.write_u8(static_cast<std::uint8_t>('A'));
+    writer.write_u8(2);
+    writer.write_zeros(5);
+    auto bytes = writer.bytes();
+    bytes[0] = static_cast<std::uint8_t>(bytes.size());
+    return bytes;
+}
+
+void insert_directory_record(std::vector<std::uint8_t>& directory, const std::vector<std::uint8_t>& record) {
+    std::size_t end = 0;
+    while (end < directory.size() && directory[end] != 0) {
+        if (directory[end] < 34) {
+            throw std::runtime_error("directory record is too short to splice");
+        }
+        end += directory[end];
+    }
+    if (end + record.size() > directory.size()) {
+        throw std::runtime_error("directory sector has no room for an overlap record");
+    }
+    std::memcpy(directory.data() + end, record.data(), record.size());
+}
+
+std::string extraction_mode(const psd::DiscManifest& manifest, const std::string& name) {
+    for (const auto& file : manifest.files) {
+        if (file.iso_path == name) {
+            return file.extraction_mode;
+        }
+    }
+    throw std::runtime_error(name + " was not extracted");
+}
+
+TEST_CASE("overlapping files stay extractable on raw and cooked discs") {
+    const auto dir = psd::test::make_temp_dir("overlap");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto opened = psd::test::must(psd::DiscImage::open(disc.cue_path));
+    const auto volume = psd::test::must(psd::parse_iso9660(opened));
+    REQUIRE_FALSE(volume.directories.empty());
+    const auto root_lba = volume.directories.front().lba;
+    const auto record = overlap_record(disc.readme_lba);
+
+    const auto raw_dir = dir / "raw";
+    std::filesystem::create_directories(raw_dir);
+    std::filesystem::copy_file(disc.cue_path, raw_dir / disc.cue_path.filename());
+    auto raw_bytes = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto sector_at = static_cast<std::size_t>(root_lba) * psd::kRawSectorSize;
+    std::vector<std::uint8_t> directory(raw_bytes.begin() + static_cast<std::ptrdiff_t>(sector_at + 24),
+                                        raw_bytes.begin() + static_cast<std::ptrdiff_t>(sector_at + 24 + 2048));
+    insert_directory_record(directory, record);
+    std::array<std::uint8_t, psd::kUserDataForm1Size> user{};
+    std::memcpy(user.data(), directory.data(), user.size());
+    const psd::XaSubheader xa{raw_bytes[sector_at + 16], raw_bytes[sector_at + 17], raw_bytes[sector_at + 18],
+                              raw_bytes[sector_at + 19]};
+    const auto encoded = psd::encode_mode2_form1_sector(root_lba, xa, user);
+    std::memcpy(raw_bytes.data() + sector_at, encoded.data(), encoded.size());
+    psd::test::must(psd::write_binary_file(raw_dir / disc.bin_path.filename(), raw_bytes));
+
+    psd::ExtractOptions options;
+    const auto raw_out = dir / "raw-out";
+    psd::test::must(psd::extract_disc(raw_dir / disc.cue_path.filename(), raw_out, options));
+    const auto raw_manifest = psd::test::must(psd::load_manifest(raw_out / "disc.json"));
+    CHECK(extraction_mode(raw_manifest, "README.TXT") == "raw_2352");
+    CHECK(extraction_mode(raw_manifest, "OVERLAP") == "raw_2352");
+
+    auto iso_bytes = psd::test::must(psd::read_binary_file(disc.iso_path));
+    const auto iso_at = static_cast<std::size_t>(root_lba) * 2048U;
+    std::vector<std::uint8_t> iso_directory(iso_bytes.begin() + static_cast<std::ptrdiff_t>(iso_at),
+                                            iso_bytes.begin() + static_cast<std::ptrdiff_t>(iso_at + 2048));
+    insert_directory_record(iso_directory, record);
+    std::memcpy(iso_bytes.data() + iso_at, iso_directory.data(), iso_directory.size());
+    const auto iso_path = dir / "overlap.iso";
+    psd::test::must(psd::write_binary_file(iso_path, iso_bytes));
+    const auto iso_out = dir / "iso-out";
+    psd::test::must(psd::extract_disc(iso_path, iso_out, options));
+    const auto iso_manifest = psd::test::must(psd::load_manifest(iso_out / "disc.json"));
+    CHECK(extraction_mode(iso_manifest, "README.TXT") == "data_2048");
+    CHECK(extraction_mode(iso_manifest, "OVERLAP") == "data_2048");
+    const auto overlap = psd::test::must(psd::read_binary_file(iso_out / "files" / "OVERLAP"));
+    CHECK(overlap.size() == 4);
+}
+
+TEST_CASE("a video submode keeps the sector verbatim") {
+    const auto dir = psd::test::make_temp_dir("video");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto bytes = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto sector_at = static_cast<std::size_t>(disc.readme_lba) * psd::kRawSectorSize;
+    std::array<std::uint8_t, psd::kUserDataForm1Size> user{};
+    std::memcpy(user.data(), bytes.data() + sector_at + 24, user.size());
+    const psd::XaSubheader xa{bytes[sector_at + 16], bytes[sector_at + 17],
+                              static_cast<std::uint8_t>(bytes[sector_at + 18] | psd::kSubmodeVideo), bytes[sector_at + 19]};
+    const auto encoded = psd::encode_mode2_form1_sector(disc.readme_lba, xa, user);
+    std::memcpy(bytes.data() + sector_at, encoded.data(), encoded.size());
+    const auto flipped = dir / "flipped";
+    std::filesystem::create_directories(flipped);
+    std::filesystem::copy_file(disc.cue_path, flipped / disc.cue_path.filename());
+    psd::test::must(psd::write_binary_file(flipped / disc.bin_path.filename(), bytes));
+
+    psd::ExtractOptions options;
+    options.verify_ecc = true;
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(flipped / disc.cue_path.filename(), out, options));
+    const auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    CHECK(extraction_mode(manifest, "README.TXT") == "raw_2352");
+    CHECK(extraction_mode(manifest, "SYSTEM.CNF") == "data_2048");
 }

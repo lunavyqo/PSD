@@ -625,13 +625,15 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                                 return Error{iso_path + " overlaps an unknown file at LBA " + std::to_string(at)};
                             }
                             overlapped = true;
-                            manifest.files[prior].extraction_mode = "raw_2352";
+                            if (disc.is_raw_2352()) {
+                                manifest.files[prior].extraction_mode = "raw_2352";
+                            }
                             continue;
                         }
                         return Error{iso_path + " overlaps another disc region at LBA " + std::to_string(at)};
                     }
                 }
-                if (overlapped) {
+                if (overlapped && disc.is_raw_2352()) {
                     file.extraction_mode = "raw_2352";
                 }
             }
