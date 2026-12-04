@@ -73,7 +73,8 @@ else()
 endif()
 
 add_library(psd_core STATIC
-    src/core/sha256.cpp)
+    src/core/sha256.cpp
+    src/core/util.cpp)
 target_include_directories(psd_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(psd_core
     PUBLIC fmt::fmt
@@ -84,7 +85,8 @@ add_executable(psd_tests
     tests/test_libraries.cpp
     tests/test_result.cpp
     tests/test_binary_io.cpp
-    tests/test_sha256.cpp)
+    tests/test_sha256.cpp
+    tests/test_util.cpp)
 target_include_directories(psd_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 target_link_libraries(psd_tests PRIVATE psd_core doctest::doctest nlohmann_json::nlohmann_json psd_warnings)
 

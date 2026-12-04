@@ -1,0 +1,226 @@
+#include "psd/util.hpp"
+
+#include <cstring>
+#include <fstream>
+
+namespace psd {
+namespace {
+
+constexpr char kHex[] = "0123456789abcdef";
+
+int hex_value(char character) {
+    if (character >= '0' && character <= '9') {
+        return character - '0';
+    }
+    if (character >= 'a' && character <= 'f') {
+        return character - 'a' + 10;
+    }
+    if (character >= 'A' && character <= 'F') {
+        return character - 'A' + 10;
+    }
+    return -1;
+}
+
+bool is_reserved_component(std::string_view component) {
+    auto stem = component;
+    const auto dot = stem.find('.');
+    if (dot != std::string_view::npos) {
+        stem = stem.substr(0, dot);
+    }
+    static constexpr std::string_view kReserved[] = {
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"};
+    for (const auto reserved : kReserved) {
+        if (iequals(stem, reserved)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+std::string to_hex(std::span<const std::uint8_t> data) {
+    std::string out(data.size() * 2U, '0');
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        out[(i * 2U)] = kHex[data[i] >> 4U];
+        out[(i * 2U) + 1U] = kHex[data[i] & 0x0FU];
+    }
+    return out;
+}
+
+Result<std::vector<std::uint8_t>> from_hex(std::string_view text) {
+    if ((text.size() % 2U) != 0U) {
+        return Error{"hex string has an odd length"};
+    }
+    std::vector<std::uint8_t> out(text.size() / 2U);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const auto hi = hex_value(text[i * 2U]);
+        const auto lo = hex_value(text[(i * 2U) + 1U]);
+        if (hi < 0 || lo < 0) {
+            return Error{"hex string contains a non-hex digit"};
+        }
+        out[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    }
+    return out;
+}
+
+Result<std::vector<std::uint8_t>> read_binary_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return Error{"failed to open " + path.string()};
+    }
+    in.seekg(0, std::ios::end);
+    const auto end = in.tellg();
+    if (end < 0) {
+        return Error{"failed to size " + path.string()};
+    }
+    in.seekg(0);
+    const auto size = static_cast<std::size_t>(end);
+    std::vector<char> raw(size);
+    if (size > 0) {
+        in.read(raw.data(), static_cast<std::streamsize>(size));
+        if (static_cast<std::size_t>(in.gcount()) != size) {
+            return Error{"short read of " + path.string()};
+        }
+    }
+    std::vector<std::uint8_t> out(size);
+    if (size > 0) {
+        std::memcpy(out.data(), raw.data(), size);
+    }
+    return out;
+}
+
+Result<void> write_bytes_to(std::ofstream& out, std::span<const std::uint8_t> data) {
+    constexpr std::size_t kChunk = 64U * 1024U;
+    std::vector<char> raw(std::min(kChunk, std::max<std::size_t>(data.size(), 1U)));
+    std::size_t offset = 0;
+    while (offset < data.size()) {
+        const auto count = std::min(raw.size(), data.size() - offset);
+        std::memcpy(raw.data(), data.data() + offset, count);
+        out.write(raw.data(), static_cast<std::streamsize>(count));
+        if (!out) {
+            return Error{"failed while writing output"};
+        }
+        offset += count;
+    }
+    return {};
+}
+
+Result<void> write_binary_file(const std::filesystem::path& path, std::span<const std::uint8_t> data) {
+    if (path.has_parent_path()) {
+        std::error_code error;
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error) {
+            return Error{"failed to create directory " + path.parent_path().string()};
+        }
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return Error{"failed to create " + path.string()};
+    }
+    return write_bytes_to(out, data);
+}
+
+Result<void> append_binary_file(const std::filesystem::path& path, std::span<const std::uint8_t> data) {
+    if (path.has_parent_path()) {
+        std::error_code error;
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error) {
+            return Error{"failed to create directory " + path.parent_path().string()};
+        }
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (!out) {
+        return Error{"failed to append " + path.string()};
+    }
+    return write_bytes_to(out, data);
+}
+
+std::string trim_copy(std::string_view text) {
+    std::size_t begin = 0;
+    while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r')) {
+        ++begin;
+    }
+    std::size_t end = text.size();
+    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r')) {
+        --end;
+    }
+    return std::string(text.substr(begin, end - begin));
+}
+
+std::string trim_trailing_spaces(std::string_view text) {
+    std::size_t end = text.size();
+    while (end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\0')) {
+        --end;
+    }
+    return std::string(text.substr(0, end));
+}
+
+bool iequals(std::string_view lhs, std::string_view rhs) {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        const auto a = (lhs[i] >= 'A' && lhs[i] <= 'Z') ? static_cast<char>(lhs[i] - 'A' + 'a') : lhs[i];
+        const auto b = (rhs[i] >= 'A' && rhs[i] <= 'Z') ? static_cast<char>(rhs[i] - 'A' + 'a') : rhs[i];
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Result<std::string> sanitize_iso_path(std::string_view iso_path) {
+    if (iso_path.empty()) {
+        return Error{"refusing an empty ISO path"};
+    }
+    if (iso_path.front() == '/' || iso_path.front() == '\\') {
+        return Error{"refusing an absolute ISO path"};
+    }
+    std::string out = "files";
+    std::string component;
+    auto flush = [&]() -> Result<void> {
+        if (component.empty() || component == "." || component == "..") {
+            return Error{"refusing an unsafe path component in " + std::string(iso_path)};
+        }
+        if (component.size() >= 2 && component[1] == ':') {
+            return Error{"refusing a drive-letter path in " + std::string(iso_path)};
+        }
+        if (!component.empty() && (component.back() == '.' || component.back() == ' ')) {
+            return Error{"refusing a trailing dot or space in " + std::string(iso_path)};
+        }
+        for (const char character : component) {
+            const auto value = static_cast<unsigned char>(character);
+            if (value < 0x20U || value == '<' || value == '>' || value == ':' || value == '"' || value == '|' ||
+                value == '?' || value == '*' || value == '\\' || value == '/') {
+                return Error{"refusing an invalid filename character in " + std::string(iso_path)};
+            }
+        }
+        if (is_reserved_component(component)) {
+            return Error{"refusing a reserved Windows filename in " + std::string(iso_path)};
+        }
+        out.push_back('/');
+        out += component;
+        component.clear();
+        return {};
+    };
+    for (const char character : iso_path) {
+        if (character == '/' || character == '\\') {
+            PSD_TRY(flush());
+        } else {
+            component.push_back(character);
+        }
+    }
+    PSD_TRY(flush());
+    return out;
+}
+
+std::uint32_t div_ceil_u32(std::uint32_t value, std::uint32_t divisor) {
+    if (value == 0) {
+        return 0;
+    }
+    return ((value - 1U) / divisor) + 1U;
+}
+
+}  // namespace psd

@@ -1,0 +1,29 @@
+#pragma once
+
+#include "psd/result.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace psd {
+
+[[nodiscard]] std::string to_hex(std::span<const std::uint8_t> data);
+[[nodiscard]] Result<std::vector<std::uint8_t>> from_hex(std::string_view text);
+
+[[nodiscard]] Result<std::vector<std::uint8_t>> read_binary_file(const std::filesystem::path& path);
+[[nodiscard]] Result<void> write_binary_file(const std::filesystem::path& path, std::span<const std::uint8_t> data);
+[[nodiscard]] Result<void> append_binary_file(const std::filesystem::path& path, std::span<const std::uint8_t> data);
+
+[[nodiscard]] std::string trim_copy(std::string_view text);
+[[nodiscard]] std::string trim_trailing_spaces(std::string_view text);
+[[nodiscard]] bool iequals(std::string_view lhs, std::string_view rhs);
+
+[[nodiscard]] Result<std::string> sanitize_iso_path(std::string_view iso_path);
+
+[[nodiscard]] std::uint32_t div_ceil_u32(std::uint32_t value, std::uint32_t divisor);
+
+}  // namespace psd
