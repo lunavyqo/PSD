@@ -227,6 +227,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         PSD_TRY_ASSIGN(bytes, read_binary_file(directory_path));
         directories.push_back(std::move(bytes));
     }
+    std::vector<std::uint8_t> directory_patched(directories.size(), 0);
 
     for (const auto& file : manifest.files) {
         const auto& key = file.alias_of.empty() ? file.host_path : file.alias_of;
@@ -265,6 +266,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             return Error{"directory index is out of range for " + file.iso_path};
         }
         PSD_TRY(patch_data_length(directories[file.directory_index], file.record_offset, new_size));
+        directory_patched[file.directory_index] = 1;
     }
 
     const bool cooked = manifest.source_format == "iso_2048";
@@ -437,7 +439,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
     }
     for (std::size_t index = 0; index < manifest.directories.size(); ++index) {
         const auto& directory = manifest.directories[index];
-        if (!directory.verbatim_file.empty() && manifest.raw_2352) {
+        if (!directory.verbatim_file.empty() && manifest.raw_2352 && directory_patched[index] == 0) {
             PSD_TRY_ASSIGN(raw_path, manifest_file(root, directory.verbatim_file));
             const auto sectors = div_ceil_u32(directory.size, 2048U);
             PSD_TRY(stream_file_at(data_bin->stream, iso_base + (static_cast<std::uint64_t>(directory.lba) * data_bin->sector_size),

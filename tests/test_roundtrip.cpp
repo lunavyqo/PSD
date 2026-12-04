@@ -3,6 +3,7 @@
 #include "psd/disc_image.hpp"
 #include "psd/extractor.hpp"
 #include "psd/iso9660.hpp"
+#include "psd/manifest.hpp"
 #include "psd/util.hpp"
 #include "psd/verifier.hpp"
 #include "synthetic_disc.hpp"
@@ -135,4 +136,39 @@ TEST_CASE("a non-canonical form 1 sector is kept verbatim") {
     const auto report = psd::test::must(psd::verify_discs(flipped / disc.cue_path.filename(), rebuilt, 10));
     CHECK(report.match);
     CHECK(report.differing_bytes == 0);
+}
+
+TEST_CASE("a size change is rebuilt when the directory was saved verbatim") {
+    const auto dir = psd::test::make_temp_dir("verbatim_dir");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto opened = psd::test::must(psd::DiscImage::open(disc.cue_path));
+    const auto volume = psd::test::must(psd::parse_iso9660(opened));
+    REQUIRE_FALSE(volume.directories.empty());
+    const auto root_lba = volume.directories.front().lba;
+
+    const auto flipped = dir / "flipped";
+    std::filesystem::create_directories(flipped);
+    std::filesystem::copy_file(disc.cue_path, flipped / disc.cue_path.filename());
+    auto bytes = psd::test::must(psd::read_binary_file(disc.bin_path));
+    bytes[(static_cast<std::size_t>(root_lba) * psd::kRawSectorSize) + 0x81CU] ^= 0x01U;
+    psd::test::must(psd::write_binary_file(flipped / disc.bin_path.filename(), bytes));
+
+    psd::ExtractOptions options;
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(flipped / disc.cue_path.filename(), out, options));
+    const auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    bool verbatim = false;
+    for (const auto& directory : manifest.directories) {
+        if (directory.lba == root_lba && !directory.verbatim_file.empty()) {
+            verbatim = true;
+        }
+    }
+    CHECK(verbatim);
+
+    auto grown = psd::test::must(psd::read_binary_file(out / "files" / "SLUS_009.99"));
+    grown.resize(4600, 0xAB);
+    psd::test::must(psd::write_binary_file(out / "files" / "SLUS_009.99", grown));
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "rebuilt"));
+    require_ecc(rebuilt);
+    CHECK(exe_length(rebuilt) == 4600);
 }
