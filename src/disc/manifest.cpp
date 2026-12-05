@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <fstream>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 
@@ -114,6 +115,71 @@ std::optional<std::uint32_t> optional_u32(const Json& json, const char* key) {
     return json.at(key).get<std::uint32_t>();
 }
 
+bool utf8_text(std::string_view text) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
+    std::size_t index = 0;
+    while (index < text.size()) {
+        const auto lead = bytes[index];
+        std::size_t extra = 0;
+        if (lead <= 0x7FU) {
+            ++index;
+            continue;
+        }
+        if ((lead & 0xE0U) == 0xC0U) {
+            extra = 1;
+            if (lead < 0xC2U) {
+                return false;
+            }
+        } else if ((lead & 0xF0U) == 0xE0U) {
+            extra = 2;
+        } else if ((lead & 0xF8U) == 0xF0U && lead <= 0xF4U) {
+            extra = 3;
+        } else {
+            return false;
+        }
+        if (index + extra >= text.size()) {
+            return false;
+        }
+        for (std::size_t mark = 1; mark <= extra; ++mark) {
+            if ((bytes[index + mark] & 0xC0U) != 0x80U) {
+                return false;
+            }
+        }
+        const auto second = bytes[index + 1U];
+        if (extra == 2 && ((lead == 0xE0U && second < 0xA0U) || (lead == 0xEDU && second >= 0xA0U))) {
+            return false;
+        }
+        if (extra == 3 && ((lead == 0xF0U && second < 0x90U) || (lead == 0xF4U && second >= 0x90U))) {
+            return false;
+        }
+        index += extra + 1U;
+    }
+    return true;
+}
+
+void put_text_or_hex(Json& item, const char* text_key, const char* hex_key, std::string_view text) {
+    if (utf8_text(text)) {
+        item[text_key] = std::string(text);
+        return;
+    }
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(text.data());
+    item[hex_key] = to_hex(std::span<const std::uint8_t>(bytes, text.size()));
+}
+
+std::string take_text_or_hex(const Json& item, const char* text_key, const char* hex_key) {
+    if (item.contains(hex_key) && !item.at(hex_key).is_null()) {
+        const auto decoded = from_hex(item.at(hex_key).get<std::string>());
+        if (!decoded.ok()) {
+            throw std::runtime_error(decoded.message());
+        }
+        return std::string(decoded.value().begin(), decoded.value().end());
+    }
+    if (item.contains(text_key) && !item.at(text_key).is_null()) {
+        return item.at(text_key).get<std::string>();
+    }
+    throw std::runtime_error(std::string(text_key) + " is missing");
+}
+
 }  // namespace
 
 Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::path& path,
@@ -215,8 +281,8 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
         Json extra = Json::array();
         for (const auto& [key, value] : manifest.boot.extra) {
             Json item = Json::object();
-            item["key"] = key;
-            item["value"] = value;
+            put_text_or_hex(item, "key", "key_hex", key);
+            put_text_or_hex(item, "value", "value_hex", value);
             extra.push_back(std::move(item));
         }
         boot["extra"] = std::move(extra);
@@ -541,7 +607,7 @@ Result<DiscManifest> load_manifest(const std::filesystem::path& path) {
         manifest.boot.event = optional_u32(boot, "event");
         manifest.boot.stack = optional_u32(boot, "stack");
         for (const auto& item : boot.at("extra")) {
-            manifest.boot.extra.emplace_back(item.at("key").get<std::string>(), item.at("value").get<std::string>());
+            manifest.boot.extra.emplace_back(take_text_or_hex(item, "key", "key_hex"), take_text_or_hex(item, "value", "value_hex"));
         }
         manifest.boot.has_exe = boot.at("has_exe").get<bool>();
         manifest.boot.exe_sha256 = boot.at("exe_sha256").get<std::string>();

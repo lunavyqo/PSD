@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -2151,3 +2152,49 @@ TEST_CASE("a cue the reader would reject is not published") {
     CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
 }
 
+
+TEST_CASE("a Shift-JIS system config value survives extraction") {
+    const auto dir = psd::test::make_temp_dir("sjis_cnf");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const std::string sjis("\x93\x8c\x8e\x96", 4);
+    const std::pair<const char*, std::string> samples[] = {{"ascii", "Tokyo"}, {"sjis", sjis}};
+    for (const auto& [label, value] : samples) {
+        auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+        const auto records = directory_records(iso, root_lba(iso));
+        const std::vector<std::uint8_t>* config = nullptr;
+        for (const auto& record : records) {
+            if (record_named(record, "SYSTEM.CNF;1")) {
+                config = &record;
+            }
+        }
+        REQUIRE(config != nullptr);
+        const auto lba = little_endian(*config, 2);
+        const auto length = little_endian(*config, 10);
+        std::string payload = "BOOT = cdrom:\\SLUS_009.99;1\nTITLE=" + value + "\n";
+        REQUIRE(payload.size() <= length);
+        const auto at = static_cast<std::size_t>(lba) * 2048U;
+        std::fill(iso.begin() + static_cast<std::ptrdiff_t>(at),
+                  iso.begin() + static_cast<std::ptrdiff_t>(at + length), static_cast<std::uint8_t>(0));
+        std::copy(payload.begin(), payload.end(), iso.begin() + static_cast<std::ptrdiff_t>(at));
+        const auto image = dir / (std::string(label) + ".iso");
+        psd::test::must(psd::write_binary_file(image, iso));
+        const auto summary = psd::test::must(psd::inspect_disc(image, false));
+        CHECK(summary.has_exe);
+        CHECK(summary.boot_path == "SLUS_009.99");
+        const auto extracted = dir / (std::string("out-") + label);
+        psd::test::must(psd::extract_disc(image, extracted, {}));
+        const auto manifest = psd::test::must(psd::load_manifest(extracted / "disc.json"));
+        bool found = false;
+        for (const auto& [key, stored] : manifest.boot.extra) {
+            if (key == "TITLE") {
+                CHECK(stored == value);
+                found = true;
+            }
+        }
+        CHECK(found);
+        const auto json = psd::test::must(psd::read_binary_file(extracted / "disc.json"));
+        CHECK(std::find(json.begin(), json.end(), static_cast<std::uint8_t>(0x93)) == json.end());
+        const auto rebuilt = psd::test::must(psd::build_disc(extracted / "disc.json", dir / (std::string("rebuilt-") + label)));
+        CHECK(psd::test::must(psd::read_binary_file(rebuilt)) == iso);
+    }
+}
