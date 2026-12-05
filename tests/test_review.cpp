@@ -2318,3 +2318,30 @@ TEST_CASE("an alias does not depend on which shared file is listed first") {
     psd::test::must(psd::build_disc(out / "disc.json", dir / "rebuilt"));
 }
 
+TEST_CASE("a multi-extent chain cannot continue under another name") {
+    const auto dir = psd::test::make_temp_dir("bad_chain");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    std::size_t readme = records.size();
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (record_named(records[index], "README.TXT;1")) {
+            readme = index;
+        }
+    }
+    REQUIRE(readme < records.size());
+    records[readme][25] = static_cast<std::uint8_t>(records[readme][25] | 0x80U);
+    auto other = renamed_record(records[readme], "Z.BIN;1");
+    other[25] = static_cast<std::uint8_t>(other[25] & static_cast<std::uint8_t>(~0x80U));
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(readme) + 1, other);
+    write_records(iso, root_lba(iso), records);
+    const auto image = dir / "broken.iso";
+    psd::test::must(psd::write_binary_file(image, iso));
+    const auto out = dir / "out";
+    std::filesystem::create_directories(out);
+    const std::vector<std::uint8_t> marker{'k'};
+    psd::test::must(psd::write_binary_file(out / "keep.txt", marker));
+    const auto extracted = psd::extract_disc(image, out, {});
+    CHECK_FALSE(extracted.ok());
+    CHECK(psd::test::must(psd::read_binary_file(out / "keep.txt")) == marker);
+}

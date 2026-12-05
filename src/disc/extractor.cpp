@@ -534,7 +534,12 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                 if (record_index >= directory.records.size()) {
                     return Error{"multi-extent file " + record.normalized_name() + " is missing its final record"};
                 }
-                extents.push_back(&directory.records[record_index]);
+                const auto& next = directory.records[record_index];
+                if (next.file_identifier != extents.front()->file_identifier) {
+                    return Error{"multi-extent file " + extents.front()->normalized_name() + " is followed by " +
+                                 next.normalized_name()};
+                }
+                extents.push_back(&next);
             }
             const auto& primary = *extents.front();
             const auto name = primary.normalized_name();
