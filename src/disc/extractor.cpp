@@ -1149,6 +1149,227 @@ struct DeletePath {
     }
 };
 
+struct DeleteTree {
+    std::filesystem::path path;
+    ~DeleteTree() {
+        if (!path.empty()) {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    }
+};
+
+Result<std::filesystem::path> create_staging_directory(const std::filesystem::path& output) {
+    for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
+        auto name = std::string(".psd-stage");
+        if (attempt > 0U) {
+            name += "-";
+            name += std::to_string(attempt);
+        }
+        const auto candidate = output / name;
+        std::error_code error;
+        if (std::filesystem::create_directory(candidate, error)) {
+            return candidate;
+        }
+        std::error_code exists_error;
+        if (error && error != std::errc::file_exists && !std::filesystem::exists(candidate, exists_error)) {
+            return Error{"could not reserve a temporary name for " + output.string()};
+        }
+    }
+    return Error{"could not reserve a temporary name for " + output.string()};
+}
+
+Result<void> publish_extracted_files(const std::filesystem::path& staging, const std::filesystem::path& output) {
+    struct Pending {
+        std::filesystem::path relative;
+        std::filesystem::path source;
+        std::filesystem::path destination;
+    };
+    std::vector<Pending> pending;
+    std::error_code error;
+    std::filesystem::recursive_directory_iterator cursor(staging, std::filesystem::directory_options::skip_permission_denied, error);
+    const std::filesystem::recursive_directory_iterator end;
+    if (error) {
+        return Error{"failed to publish " + staging.string()};
+    }
+    while (cursor != end) {
+        const auto regular = cursor->is_regular_file(error);
+        if (!error && regular) {
+            const auto relative = std::filesystem::relative(cursor->path(), staging, error);
+            bool escapes = error || relative.empty() || relative.has_root_path();
+            for (const auto& part : relative) {
+                if (part == "..") {
+                    escapes = true;
+                }
+            }
+            if (escapes) {
+                return Error{"failed to publish " + cursor->path().string()};
+            }
+            pending.push_back(Pending{relative, cursor->path(), output / relative});
+        }
+        error.clear();
+        cursor.increment(error);
+        if (error) {
+            return Error{"failed to publish " + staging.string()};
+        }
+    }
+    std::sort(pending.begin(), pending.end(), [](const Pending& left, const Pending& right) {
+        const auto left_manifest = left.relative == std::filesystem::path("disc.json");
+        const auto right_manifest = right.relative == std::filesystem::path("disc.json");
+        if (left_manifest != right_manifest) {
+            return !left_manifest;
+        }
+        return path_to_utf8(left.relative) < path_to_utf8(right.relative);
+    });
+
+    for (const auto& item : pending) {
+        if (is_read_only_file(item.destination)) {
+            return Error{"refusing to replace read-only file " + path_to_utf8(item.destination)};
+        }
+    }
+
+    struct Moved {
+        std::filesystem::path destination;
+        std::filesystem::path backup;
+        bool had_original = false;
+    };
+    struct PrivateBackups {
+        std::filesystem::path path;
+        bool release = true;
+        ~PrivateBackups() {
+            if (release && !path.empty()) {
+                std::error_code error;
+                std::filesystem::remove_all(path, error);
+            }
+        }
+    };
+    std::vector<Moved> done;
+    std::vector<std::filesystem::path> created_directories;
+    PrivateBackups backups;
+    bool needs_backup = false;
+    std::vector<std::filesystem::path> destinations;
+    destinations.reserve(pending.size());
+    for (const auto& item : pending) {
+        destinations.push_back(item.destination);
+        std::error_code exists_error;
+        if (std::filesystem::exists(item.destination, exists_error) && !exists_error) {
+            needs_backup = true;
+        } else if (exists_error) {
+            return Error{"failed to replace " + path_to_utf8(item.destination)};
+        }
+    }
+    if (needs_backup) {
+        PSD_TRY_ASSIGN(created, create_private_directory(output, destinations));
+        backups.path = std::move(created);
+    }
+    std::uint32_t backup_index = 0;
+    auto rollback = [&]() -> bool {
+        bool restored = true;
+        for (auto item = done.rbegin(); item != done.rend(); ++item) {
+            std::error_code restore;
+            std::filesystem::remove(item->destination, restore);
+            if (item->had_original) {
+                restore.clear();
+                std::filesystem::rename(item->backup, item->destination, restore);
+                if (restore) {
+                    restored = false;
+                }
+            }
+        }
+        std::sort(created_directories.begin(), created_directories.end(), [](const auto& left, const auto& right) {
+            return path_to_utf8(left).size() > path_to_utf8(right).size();
+        });
+        for (const auto& directory : created_directories) {
+            std::error_code restore;
+            std::filesystem::remove(directory, restore);
+        }
+        if (!restored) {
+            backups.release = false;
+        }
+        return restored;
+    };
+    auto finish_error = [&](const std::string& message) -> Result<void> {
+        rollback();
+        if (!backups.release && !backups.path.empty()) {
+            return Error{message + "; the previous file is in " + path_to_utf8(backups.path)};
+        }
+        return Error{message};
+    };
+    auto ensure_parent = [&](const std::filesystem::path& destination) -> Result<void> {
+        std::vector<std::filesystem::path> missing;
+        auto cursor_path = destination.parent_path();
+        while (!cursor_path.empty() && cursor_path != output) {
+            std::error_code parent_error;
+            if (std::filesystem::exists(cursor_path, parent_error)) {
+                if (parent_error || !std::filesystem::is_directory(cursor_path, parent_error) || parent_error) {
+                    return finish_error("failed to create " + path_to_utf8(cursor_path));
+                }
+                break;
+            }
+            if (parent_error) {
+                return finish_error("failed to create " + path_to_utf8(cursor_path));
+            }
+            missing.push_back(cursor_path);
+            if (!cursor_path.has_parent_path() || cursor_path.parent_path() == cursor_path) {
+                break;
+            }
+            cursor_path = cursor_path.parent_path();
+        }
+        for (auto directory = missing.rbegin(); directory != missing.rend(); ++directory) {
+            std::error_code parent_error;
+            if (!std::filesystem::create_directory(*directory, parent_error) || parent_error) {
+                return finish_error("failed to create " + path_to_utf8(*directory));
+            }
+            created_directories.push_back(*directory);
+        }
+        return {};
+    };
+
+    try {
+    for (const auto& item : pending) {
+        std::error_code item_error;
+        if (std::filesystem::is_directory(item.destination, item_error) && !item_error) {
+            return finish_error("refusing to replace directory " + path_to_utf8(item.destination));
+        }
+        auto parent = ensure_parent(item.destination);
+        if (!parent.ok()) {
+            return parent.error();
+        }
+        Moved moved;
+        moved.destination = item.destination;
+        moved.had_original = std::filesystem::exists(item.destination, item_error);
+        if (item_error) {
+            return finish_error("failed to replace " + path_to_utf8(item.destination));
+        }
+        if (moved.had_original) {
+            if (backups.path.empty()) {
+                return finish_error("failed to replace " + path_to_utf8(item.destination));
+            }
+            moved.backup = backups.path / std::to_string(backup_index++);
+            std::filesystem::rename(item.destination, moved.backup, item_error);
+            if (item_error) {
+                return finish_error("failed to replace " + path_to_utf8(item.destination));
+            }
+        }
+        std::filesystem::rename(item.source, item.destination, item_error);
+        if (item_error) {
+            std::error_code restore;
+            if (moved.had_original) {
+                std::filesystem::rename(moved.backup, item.destination, restore);
+                if (restore) {
+                    backups.release = false;
+                }
+            }
+            return finish_error("failed to publish " + path_to_utf8(item.destination));
+        }
+        done.push_back(std::move(moved));
+    }
+    } catch (...) {
+        return finish_error("failed to publish the extracted files");
+    }
+    return {};
+}
+
 void remember_output(std::vector<std::string>& paths, const std::string& relative) {
     if (!relative.empty()) {
         paths.push_back(relative);
@@ -1277,21 +1498,20 @@ Result<DiscSummary> extract_disc(const std::filesystem::path& input,
     if (error) {
         return Error{"failed to create " + output.string()};
     }
-    DeletePath staged_manifest;
+    DeletePath reserved_temp;
     {
-        PSD_TRY_ASSIGN(staged, create_unused_file(manifest_path, ".psd-tmp", ".psd-tmp-"));
-        staged_manifest.path = std::move(staged);
+        PSD_TRY_ASSIGN(reserved, create_unused_file(manifest_path, ".psd-tmp", ".psd-tmp-"));
+        reserved_temp.path = std::move(reserved);
     }
-    std::optional<std::filesystem::path> backup;
-    if (std::filesystem::exists(manifest_path, error) && !error) {
-        PSD_TRY_ASSIGN(backup_name, find_unused_name(manifest_path, ".psd-newbak", ".psd-newbak-"));
-        backup = std::move(backup_name);
-    } else if (error) {
+    if (!std::filesystem::exists(manifest_path, error) && error) {
         return Error{"failed to replace " + manifest_path.string()};
-    } else {
-        backup = std::filesystem::path{};
     }
-    PSD_TRY_ASSIGN(manifest, build_manifest(disc, volume, &output));
+    DeleteTree staging_tree;
+    {
+        PSD_TRY_ASSIGN(staging, create_staging_directory(output));
+        staging_tree.path = std::move(staging);
+    }
+    PSD_TRY_ASSIGN(manifest, build_manifest(disc, volume, &staging_tree.path));
     if (preflight) {
         apply_boot_config(manifest, *preflight);
     } else {
@@ -1310,15 +1530,16 @@ Result<DiscSummary> extract_disc(const std::filesystem::path& input,
                 std::string splat_target(host);
                 if (file->extraction_mode == "raw_2352") {
                     splat_target = "meta/boot.exe";
-                    PSD_TRY(write_binary_file(output / splat_target, bytes));
+                    PSD_TRY(write_binary_file(staging_tree.path / splat_target, bytes));
                 }
                 const auto yaml = format_splat_starter_yaml(manifest.boot.exe, splat_target, manifest.boot.exe_sha256);
                 std::vector<std::uint8_t> yaml_bytes(yaml.begin(), yaml.end());
-                PSD_TRY(write_binary_file(output / "splat.yaml", yaml_bytes));
+                PSD_TRY(write_binary_file(staging_tree.path / "splat.yaml", yaml_bytes));
             }
         }
     }
-    PSD_TRY(save_manifest(manifest, manifest_path, staged_manifest.path, backup));
+    PSD_TRY(save_manifest(manifest, staging_tree.path / "disc.json"));
+    PSD_TRY(publish_extracted_files(staging_tree.path, output));
     return summary_from(manifest, scan);
 }
 

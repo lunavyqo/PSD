@@ -364,6 +364,78 @@ Result<std::filesystem::path> find_unused_name(const std::filesystem::path& path
     return Error{"could not reserve a temporary name for " + path.string()};
 }
 
+namespace {
+
+bool same_or_nested(const std::filesystem::path& path, const std::filesystem::path& root) {
+    if (path.empty() || root.empty()) {
+        return false;
+    }
+    const auto normal = path.lexically_normal();
+    const auto base = root.lexically_normal();
+    auto cursor = normal.begin();
+    for (auto base_cursor = base.begin(); base_cursor != base.end(); ++base_cursor, ++cursor) {
+        if (cursor == normal.end() || *cursor != *base_cursor) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool is_read_only_file(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    if ((attributes & FILE_ATTRIBUTE_READONLY) != 0) {
+        return true;
+    }
+#endif
+    std::error_code error;
+    const auto status = std::filesystem::status(path, error);
+    if (error || !std::filesystem::exists(status) || std::filesystem::is_directory(status)) {
+        return false;
+    }
+    const auto perms = status.permissions();
+    if (perms == std::filesystem::perms::unknown) {
+        return false;
+    }
+    return (perms & std::filesystem::perms::owner_write) == std::filesystem::perms::none;
+}
+
+Result<std::filesystem::path> create_private_directory(const std::filesystem::path& parent,
+                                                      const std::vector<std::filesystem::path>& avoid) {
+    for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
+        auto name = std::string(".psd-backup");
+        if (attempt > 0U) {
+            name += "-";
+            name += std::to_string(attempt);
+        }
+        const auto candidate = parent / name;
+        bool blocked = false;
+        for (const auto& path : avoid) {
+            if (same_or_nested(candidate, path) || same_or_nested(path, candidate)) {
+                blocked = true;
+                break;
+            }
+        }
+        if (blocked) {
+            continue;
+        }
+        std::error_code error;
+        if (std::filesystem::create_directory(candidate, error)) {
+            return candidate;
+        }
+        std::error_code exists_error;
+        if (error && error != std::errc::file_exists && !std::filesystem::exists(candidate, exists_error)) {
+            return Error{"could not reserve a temporary name for " + parent.string()};
+        }
+    }
+    return Error{"could not reserve a temporary name for " + parent.string()};
+}
+
 std::uint32_t div_ceil_u32(std::uint32_t value, std::uint32_t divisor) {
     if (value == 0) {
         return 0;

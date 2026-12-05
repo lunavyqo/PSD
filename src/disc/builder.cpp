@@ -43,10 +43,6 @@ struct TemporaryOutputs {
     }
 };
 
-Result<std::filesystem::path> unused_backup(const std::filesystem::path& final_path) {
-    return find_unused_name(final_path, ".psd-newbak", ".psd-newbak-");
-}
-
 Result<std::filesystem::path> unused_temp(const std::filesystem::path& final_path) {
     return create_unused_file(final_path, ".psd-tmp", ".psd-tmp-");
 }
@@ -54,7 +50,7 @@ Result<std::filesystem::path> unused_temp(const std::filesystem::path& final_pat
 Result<void> refuse_directory(const std::filesystem::path& path) {
     std::error_code error;
     if (std::filesystem::is_directory(path, error)) {
-        return Error{"refusing to replace directory " + path.string()};
+        return Error{"refusing to replace directory " + path_to_utf8(path)};
     }
     return {};
 }
@@ -70,59 +66,107 @@ Result<void> publish_outputs(const std::vector<StagedOutput>& staged) {
         std::filesystem::path backup;
         bool had_original = false;
     };
-    std::vector<Moved> done;
-    auto rollback = [&]() {
-        for (auto it = done.rbegin(); it != done.rend(); ++it) {
-            std::error_code error;
-            std::filesystem::remove(it->final_path, error);
-            if (it->had_original) {
-                std::filesystem::rename(it->backup, it->final_path, error);
+    struct PrivateBackups {
+        std::filesystem::path path;
+        bool release = true;
+        ~PrivateBackups() {
+            if (release && !path.empty()) {
+                std::error_code error;
+                std::filesystem::remove_all(path, error);
             }
         }
     };
     for (const auto& item : staged) {
-        Moved moved;
-        moved.final_path = item.final_path;
-        std::error_code error;
-        moved.had_original = std::filesystem::exists(item.final_path, error);
-        if (error) {
-            rollback();
-            return Error{"failed to replace " + item.final_path.string()};
+        if (is_read_only_file(item.final_path)) {
+            return Error{"refusing to replace read-only file " + path_to_utf8(item.final_path)};
         }
-        auto directory = refuse_directory(item.final_path);
-        if (!directory.ok()) {
-            rollback();
-            return directory.error();
-        }
-        if (moved.had_original) {
-            auto backup = unused_backup(item.final_path);
-            if (!backup.ok()) {
-                rollback();
-                return backup.error();
-            }
-            moved.backup = std::move(backup.value());
-            std::filesystem::rename(item.final_path, moved.backup, error);
-            if (error) {
-                rollback();
-                return Error{"failed to replace " + item.final_path.string()};
-            }
-        }
-        std::filesystem::rename(item.temp, item.final_path, error);
-        if (error) {
-            std::error_code restore;
-            if (moved.had_original) {
-                std::filesystem::rename(moved.backup, item.final_path, restore);
-            }
-            rollback();
-            return Error{"failed to publish " + item.final_path.string()};
-        }
-        done.push_back(std::move(moved));
     }
-    for (const auto& moved : done) {
-        if (moved.had_original) {
-            std::error_code error;
-            std::filesystem::remove(moved.backup, error);
+    std::vector<Moved> done;
+    PrivateBackups backups;
+    bool needs_backup = false;
+    std::vector<std::filesystem::path> destinations;
+    destinations.reserve(staged.size());
+    for (const auto& item : staged) {
+        destinations.push_back(item.final_path);
+        std::error_code error;
+        if (std::filesystem::exists(item.final_path, error) && !error) {
+            needs_backup = true;
+        } else if (error) {
+            return Error{"failed to replace " + path_to_utf8(item.final_path)};
         }
+    }
+    if (needs_backup) {
+        auto parent = staged.front().final_path.parent_path();
+        if (parent.empty()) {
+            parent = std::filesystem::path(".");
+        }
+        PSD_TRY_ASSIGN(created, create_private_directory(parent, destinations));
+        backups.path = std::move(created);
+    }
+    std::uint32_t backup_index = 0;
+    auto rollback = [&]() -> bool {
+        bool restored = true;
+        for (auto it = done.rbegin(); it != done.rend(); ++it) {
+            std::error_code error;
+            std::filesystem::remove(it->final_path, error);
+            if (it->had_original) {
+                error.clear();
+                std::filesystem::rename(it->backup, it->final_path, error);
+                if (error) {
+                    restored = false;
+                }
+            }
+        }
+        if (!restored) {
+            backups.release = false;
+        }
+        return restored;
+    };
+    auto finish_error = [&](const std::string& message) -> Result<void> {
+        rollback();
+        if (!backups.release && !backups.path.empty()) {
+            return Error{message + "; the previous file is in " + path_to_utf8(backups.path)};
+        }
+        return Error{message};
+    };
+    try {
+        for (const auto& item : staged) {
+            Moved moved;
+            moved.final_path = item.final_path;
+            std::error_code error;
+            moved.had_original = std::filesystem::exists(item.final_path, error);
+            if (error) {
+                return finish_error("failed to replace " + path_to_utf8(item.final_path));
+            }
+            auto directory = refuse_directory(item.final_path);
+            if (!directory.ok()) {
+                return finish_error(directory.error().message);
+            }
+            if (moved.had_original) {
+                if (backups.path.empty()) {
+                    return finish_error("failed to replace " + path_to_utf8(item.final_path));
+                }
+                moved.backup = backups.path / std::to_string(backup_index++);
+                std::filesystem::rename(item.final_path, moved.backup, error);
+                if (error) {
+                    return finish_error("failed to replace " + path_to_utf8(item.final_path));
+                }
+            }
+            std::filesystem::rename(item.temp, item.final_path, error);
+            if (error) {
+                std::error_code restore;
+                if (moved.had_original) {
+                    std::filesystem::rename(moved.backup, item.final_path, restore);
+                    if (restore) {
+                        backups.release = false;
+                    }
+                }
+                return finish_error("failed to publish " + path_to_utf8(item.final_path));
+            }
+            done.push_back(std::move(moved));
+        }
+    } catch (...) {
+        return finish_error("failed to publish the rebuilt files");
     }
     return {};
 }
@@ -258,14 +302,14 @@ Result<void> stream_file_at(std::fstream& stream,
     std::error_code error;
     const auto size = std::filesystem::file_size(path, error);
     if (error) {
-        return Error{"failed to open " + path.string()};
+        return Error{"failed to open " + path_to_utf8(path)};
     }
     if (static_cast<std::uintmax_t>(size) != expected) {
         return Error{std::string(problem)};
     }
     std::ifstream input(path, std::ios::binary);
     if (!input) {
-        return Error{"failed to open " + path.string()};
+        return Error{"failed to open " + path_to_utf8(path)};
     }
     std::vector<std::uint8_t> buffer(64U * 1024U);
     std::uint64_t done = 0;
@@ -321,7 +365,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         std::error_code error;
         const auto size = std::filesystem::file_size(path, error);
         if (error) {
-            return Error{"missing extracted file " + path.string()};
+            return Error{"missing extracted file " + path_to_utf8(path)};
         }
         host_sizes.emplace(file.host_path, static_cast<std::uint64_t>(size));
     }
@@ -520,7 +564,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             std::error_code error;
             std::filesystem::create_directories(bin.path.parent_path(), error);
             if (error) {
-                return Error{"failed to create " + bin.path.parent_path().string()};
+                return Error{"failed to create " + path_to_utf8(bin.path.parent_path())};
             }
         }
     }
@@ -532,14 +576,14 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         PSD_TRY_ASSIGN(path, manifest_file(root, relative));
         std::error_code error;
         if (!std::filesystem::exists(path, error) || error) {
-            return Error{"missing extracted file " + path.string()};
+            return Error{"missing extracted file " + path_to_utf8(path)};
         }
         auto conflicts = [&](const std::filesystem::path& destination) -> Result<void> {
             if (destination.empty() || !std::filesystem::exists(destination, error) || error) {
                 return {};
             }
             if (std::filesystem::equivalent(destination, path, error) && !error) {
-                return Error{"refusing to overwrite input " + path.string()};
+                return Error{"refusing to overwrite input " + path_to_utf8(path)};
             }
             return {};
         };
@@ -699,14 +743,14 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         temps.paths.push_back(bin.temp_path);
         bin.stream.open(bin.temp_path, std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
         if (!bin.stream) {
-            return Error{"failed to create " + bin.temp_path.string()};
+            return Error{"failed to create " + path_to_utf8(bin.temp_path)};
         }
         const auto bytes = static_cast<std::uint64_t>(bin.sectors) * bin.sector_size;
         if (bytes > 0) {
             bin.stream.seekp(static_cast<std::streamoff>(bytes - 1U));
             bin.stream.put('\0');
             if (!bin.stream) {
-                return Error{"failed to size " + bin.temp_path.string()};
+                return Error{"failed to size " + path_to_utf8(bin.temp_path)};
             }
         }
     }
@@ -745,7 +789,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             }
             std::ifstream input(raw_path, std::ios::binary);
             if (!input) {
-                return Error{"failed to open " + raw_path.string()};
+                return Error{"failed to open " + path_to_utf8(raw_path)};
             }
             for (const auto lba : manifest.volume_descriptor_lbas) {
                 std::array<std::uint8_t, kRawSectorSize> sector{};
@@ -819,7 +863,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             PSD_TRY_ASSIGN(raw_path, manifest_file(root, directory.verbatim_file));
             std::ifstream verbatim(raw_path, std::ios::binary);
             if (!verbatim) {
-                return Error{"failed to open " + raw_path.string()};
+                return Error{"failed to open " + path_to_utf8(raw_path)};
             }
             for (std::uint32_t sector = 0; sector < sectors; ++sector) {
                 const auto dirty = sector < directory_dirty[index].size() && directory_dirty[index][sector] != 0;
@@ -877,7 +921,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         PSD_TRY_ASSIGN(file_path, manifest_file(root, key));
         std::ifstream input(file_path, std::ios::binary);
         if (!input) {
-            return Error{"failed to open " + file_path.string()};
+            return Error{"failed to open " + path_to_utf8(file_path)};
         }
         const auto new_size = static_cast<std::uint32_t>(host_sizes.at(key));
         if (file.extraction_mode == "track_span") {
@@ -895,7 +939,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             std::ifstream audio_input(audio_path, std::ios::binary);
             audio_input.seekg(static_cast<std::streamoff>(slice));
             if (!audio_input) {
-                return Error{"failed to open " + audio_path.string()};
+                return Error{"failed to open " + path_to_utf8(audio_path)};
             }
             std::vector<std::uint8_t> host(new_size);
             std::vector<std::uint8_t> from_track(new_size);
@@ -1053,7 +1097,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
     for (auto& bin : bins) {
         bin.stream.flush();
         if (!bin.stream) {
-            return Error{"failed to flush " + bin.path.string()};
+            return Error{"failed to flush " + path_to_utf8(bin.path)};
         }
         bin.stream.close();
         staged.push_back(StagedOutput{bin.temp_path, bin.path});

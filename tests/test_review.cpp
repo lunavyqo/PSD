@@ -1448,8 +1448,7 @@ TEST_CASE("a failed extract keeps the previous files") {
 
     std::filesystem::remove(out / "disc.json.psd-tmp");
     for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
-        auto occupied = out / "disc.json";
-        occupied += attempt == 0U ? std::string(".psd-newbak") : (std::string(".psd-newbak-") + std::to_string(attempt));
+        auto occupied = out / (attempt == 0U ? std::string(".psd-backup") : (std::string(".psd-backup-") + std::to_string(attempt)));
         psd::test::must(psd::write_binary_file(occupied, std::vector<std::uint8_t>{'b'}));
     }
     const auto backups_full = psd::extract_disc(disc.cue_path, out, {});
@@ -1457,6 +1456,7 @@ TEST_CASE("a failed extract keeps the previous files") {
     const auto still = psd::test::must(psd::read_binary_file(out / "files" / "README.TXT"));
     CHECK(std::string(still.begin(), still.end()) == edited);
     CHECK(psd::test::must(psd::sha256_file(out / "disc.json")) == manifest_hash);
+    CHECK(psd::test::must(psd::read_binary_file(out / ".psd-backup")) == std::vector<std::uint8_t>{'b'});
 }
 
 TEST_CASE("a failed publish restores every output it replaced") {
@@ -1473,20 +1473,30 @@ TEST_CASE("a failed publish restores every output it replaced") {
     readme[0] = static_cast<std::uint8_t>('Q');
     psd::test::must(psd::write_binary_file(out / "files" / "README.TXT", readme));
     for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
-        auto occupied = cue;
-        occupied += attempt == 0U ? std::string(".psd-newbak") : (std::string(".psd-newbak-") + std::to_string(attempt));
+        auto occupied = dir / (attempt == 0U ? std::string(".psd-backup") : (std::string(".psd-backup-") + std::to_string(attempt)));
         psd::test::must(psd::write_binary_file(occupied, std::vector<std::uint8_t>{'k'}));
     }
     const auto failed = psd::build_disc(out / "disc.json", dir / "release");
     CHECK_FALSE(failed.ok());
     CHECK(psd::test::must(psd::sha256_file(bin)) == before_bin);
     CHECK(psd::test::must(psd::read_binary_file(cue)) == before_cue);
-    auto stranded = bin;
-    stranded += ".psd-newbak";
-    CHECK_FALSE(std::filesystem::exists(stranded));
-    auto sentinel = cue;
-    sentinel += ".psd-newbak";
-    CHECK(psd::test::must(psd::read_binary_file(sentinel)) == std::vector<std::uint8_t>{'k'});
+    CHECK_FALSE(std::filesystem::exists(bin.string() + ".psd-newbak"));
+    CHECK(psd::test::must(psd::read_binary_file(dir / ".psd-backup")) == std::vector<std::uint8_t>{'k'});
+#ifdef _WIN32
+    for (unsigned attempt = 0; attempt < 1000U; ++attempt) {
+        auto occupied = dir / (attempt == 0U ? std::string(".psd-backup") : (std::string(".psd-backup-") + std::to_string(attempt)));
+        std::filesystem::remove(occupied);
+    }
+    const auto locked = CreateFileW(cue.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(locked != INVALID_HANDLE_VALUE);
+    const auto locked_failed = psd::build_disc(out / "disc.json", dir / "release");
+    CloseHandle(locked);
+    CHECK_FALSE(locked_failed.ok());
+    CHECK(psd::test::must(psd::sha256_file(bin)) == before_bin);
+    CHECK(psd::test::must(psd::read_binary_file(cue)) == before_cue);
+    CHECK_FALSE(std::filesystem::exists(dir / ".psd-backup"));
+    CHECK_FALSE(std::filesystem::exists(bin.string() + ".psd-newbak"));
+#endif
 }
 
 TEST_CASE("an overlapping audio track is rejected before the image is replaced") {
@@ -1587,3 +1597,323 @@ TEST_CASE("a broken primary SYSTEM.CNF is rejected before extraction") {
     CHECK(extracted.message().find("BOOT") != std::string::npos);
     CHECK_FALSE(std::filesystem::exists(extracted_dir));
 }
+
+TEST_CASE("a late extract failure restores every file it replaced") {
+    const auto dir = psd::test::make_temp_dir("extract_rollback");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    const std::string edited = "pending edit\n";
+    const auto readme_path = out / "files" / "README.TXT";
+    const auto manifest_path = out / "disc.json";
+    const auto kept_path = out / "keep.txt";
+    psd::test::must(psd::write_binary_file(readme_path, std::vector<std::uint8_t>(edited.begin(), edited.end())));
+    const std::string kept = "leave this note\n";
+    psd::test::must(psd::write_binary_file(kept_path, std::vector<std::uint8_t>(kept.begin(), kept.end())));
+    const auto manifest_hash = psd::test::must(psd::sha256_file(manifest_path));
+    auto expect_unchanged = [&]() {
+        const auto readme = psd::test::must(psd::read_binary_file(readme_path));
+        CHECK(std::string(readme.begin(), readme.end()) == edited);
+        CHECK(psd::test::must(psd::sha256_file(manifest_path)) == manifest_hash);
+        const auto note = psd::test::must(psd::read_binary_file(kept_path));
+        CHECK(std::string(note.begin(), note.end()) == kept);
+        CHECK_FALSE(std::filesystem::exists(readme_path.string() + ".psd-newbak"));
+        CHECK_FALSE(std::filesystem::exists(manifest_path.string() + ".psd-newbak"));
+        for (const auto& entry : std::filesystem::directory_iterator(out)) {
+            CHECK(entry.path().filename().string().find(".psd-stage") == std::string::npos);
+        }
+    };
+
+    const auto blocked_payload = out / "meta" / "dir_0.bin";
+    std::filesystem::remove(blocked_payload);
+    std::filesystem::create_directory(blocked_payload);
+    const std::vector<std::uint8_t> marker{'m', 'a', 'r', 'k'};
+    psd::test::must(psd::write_binary_file(blocked_payload / "keep.txt", marker));
+    const auto payload_failed = psd::extract_disc(disc.cue_path, out, {});
+    CHECK_FALSE(payload_failed.ok());
+    CHECK(payload_failed.message().find("directory") != std::string::npos);
+    expect_unchanged();
+    CHECK(psd::test::must(psd::read_binary_file(blocked_payload / "keep.txt")) == marker);
+    std::filesystem::remove_all(blocked_payload);
+
+    std::filesystem::create_directory(out / "splat.yaml");
+    psd::test::must(psd::write_binary_file(out / "splat.yaml" / "keep.txt", marker));
+    psd::ExtractOptions splat;
+    splat.emit_splat = true;
+    const auto splat_failed = psd::extract_disc(disc.cue_path, out, splat);
+    CHECK_FALSE(splat_failed.ok());
+    CHECK(splat_failed.message().find("directory") != std::string::npos);
+    expect_unchanged();
+    CHECK(psd::test::must(psd::read_binary_file(out / "splat.yaml" / "keep.txt")) == marker);
+    std::filesystem::remove_all(out / "splat.yaml");
+
+#ifdef _WIN32
+    const auto locked = CreateFileW(manifest_path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(locked != INVALID_HANDLE_VALUE);
+    const auto locked_failed = psd::extract_disc(disc.cue_path, out, {});
+    CloseHandle(locked);
+    CHECK_FALSE(locked_failed.ok());
+    CHECK(locked_failed.message().find("disc.json") != std::string::npos);
+    expect_unchanged();
+#endif
+
+    psd::test::must(psd::extract_disc(disc.cue_path, out, splat));
+    const auto replaced = psd::test::must(psd::read_binary_file(readme_path));
+    CHECK(std::string(replaced.begin(), replaced.end()) == "alias-body\n");
+    CHECK(std::filesystem::is_regular_file(manifest_path));
+    CHECK(std::filesystem::is_regular_file(out / "splat.yaml"));
+    CHECK(std::filesystem::is_regular_file(blocked_payload));
+    const auto note = psd::test::must(psd::read_binary_file(kept_path));
+    CHECK(std::string(note.begin(), note.end()) == kept);
+}
+
+struct ReadOnlyFile {
+    std::filesystem::path path;
+    explicit ReadOnlyFile(std::filesystem::path file) : path(std::move(file)) {
+        std::error_code error;
+        std::filesystem::permissions(path, std::filesystem::perms::owner_write, std::filesystem::perm_options::remove, error);
+#ifdef _WIN32
+        const auto attrs = GetFileAttributesW(path.c_str());
+        REQUIRE(attrs != INVALID_FILE_ATTRIBUTES);
+        REQUIRE(SetFileAttributesW(path.c_str(), attrs | static_cast<DWORD>(FILE_ATTRIBUTE_READONLY)) != 0);
+#else
+        REQUIRE_FALSE(error);
+#endif
+    }
+    ~ReadOnlyFile() { clear(); }
+    void clear() const {
+        std::error_code error;
+        std::filesystem::permissions(path, std::filesystem::perms::owner_write, std::filesystem::perm_options::add, error);
+#ifdef _WIN32
+        const auto attrs = GetFileAttributesW(path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            SetFileAttributesW(path.c_str(), attrs & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY));
+        }
+#endif
+    }
+    [[nodiscard]] bool active() const {
+#ifdef _WIN32
+        const auto attrs = GetFileAttributesW(path.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+#else
+        std::error_code error;
+        const auto status = std::filesystem::status(path, error);
+        return !error && (status.permissions() & std::filesystem::perms::owner_write) == std::filesystem::perms::none;
+#endif
+    }
+};
+
+bool reserved_name_left(const std::filesystem::path& directory) {
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+        const auto name = entry.path().filename().string();
+        if (name.find(".psd-backup") != std::string::npos || name.find(".psd-stage") != std::string::npos ||
+            name.find(".psd-newbak") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+TEST_CASE("a read-only extract destination is left untouched") {
+    const auto dir = psd::test::make_temp_dir("readonly_extract");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    const auto readme_path = out / "files" / "README.TXT";
+    const auto system_path = out / "files" / "SYSTEM.CNF";
+    const std::string edited = "pending edit\n";
+    psd::test::must(psd::write_binary_file(readme_path, std::vector<std::uint8_t>(edited.begin(), edited.end())));
+    const std::string kept = "leave this note\n";
+    const auto kept_path = out / "keep.txt";
+    psd::test::must(psd::write_binary_file(kept_path, std::vector<std::uint8_t>(kept.begin(), kept.end())));
+    const auto manifest_hash = psd::test::must(psd::sha256_file(out / "disc.json"));
+    const auto system_hash = psd::test::must(psd::sha256_file(system_path));
+    {
+        ReadOnlyFile read_only(readme_path);
+        REQUIRE(read_only.active());
+        const auto failed = psd::extract_disc(disc.cue_path, out, {});
+        CHECK_FALSE(failed.ok());
+        CHECK(failed.message().find("read-only") != std::string::npos);
+        CHECK(read_only.active());
+        const auto readme = psd::test::must(psd::read_binary_file(readme_path));
+        CHECK(std::string(readme.begin(), readme.end()) == edited);
+        CHECK(psd::test::must(psd::sha256_file(out / "disc.json")) == manifest_hash);
+        CHECK(psd::test::must(psd::sha256_file(system_path)) == system_hash);
+        const auto note = psd::test::must(psd::read_binary_file(kept_path));
+        CHECK(std::string(note.begin(), note.end()) == kept);
+        CHECK_FALSE(reserved_name_left(out));
+        CHECK_FALSE(std::filesystem::exists(readme_path.string() + ".psd-newbak"));
+        read_only.clear();
+        REQUIRE_FALSE(read_only.active());
+    }
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    const auto replaced = psd::test::must(psd::read_binary_file(readme_path));
+    CHECK(std::string(replaced.begin(), replaced.end()) == "alias-body\n");
+    const auto note = psd::test::must(psd::read_binary_file(kept_path));
+    CHECK(std::string(note.begin(), note.end()) == kept);
+    CHECK_FALSE(reserved_name_left(out));
+#ifdef _WIN32
+    const auto attrs = GetFileAttributesW(readme_path.c_str());
+    CHECK(attrs != INVALID_FILE_ATTRIBUTES);
+    CHECK((attrs & FILE_ATTRIBUTE_READONLY) == 0);
+#endif
+}
+
+TEST_CASE("a read-only rebuilt image is left untouched") {
+    const auto dir = psd::test::make_temp_dir("readonly_build");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto bin = dir / "kept.bin";
+    const auto cue = dir / "kept.cue";
+    const auto before_bin = psd::test::must(psd::sha256_file(bin));
+    const auto before_cue = psd::test::must(psd::sha256_file(cue));
+    auto readme = psd::test::must(psd::read_binary_file(out / "files" / "README.TXT"));
+    readme[0] = static_cast<std::uint8_t>('Q');
+    psd::test::must(psd::write_binary_file(out / "files" / "README.TXT", readme));
+    {
+        ReadOnlyFile read_only(bin);
+        REQUIRE(read_only.active());
+        const auto failed = psd::build_disc(out / "disc.json", dir / "kept");
+        CHECK_FALSE(failed.ok());
+        CHECK(failed.message().find("read-only") != std::string::npos);
+        CHECK(read_only.active());
+        CHECK(psd::test::must(psd::sha256_file(bin)) == before_bin);
+        CHECK(psd::test::must(psd::sha256_file(cue)) == before_cue);
+        CHECK_FALSE(std::filesystem::exists(dir / ".psd-backup"));
+        CHECK_FALSE(std::filesystem::exists(bin.string() + ".psd-newbak"));
+        read_only.clear();
+        REQUIRE_FALSE(read_only.active());
+    }
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    CHECK(psd::test::must(psd::sha256_file(bin)) != before_bin);
+    CHECK(std::filesystem::is_regular_file(cue));
+#ifdef _WIN32
+    const auto attrs = GetFileAttributesW(bin.c_str());
+    CHECK(attrs != INVALID_FILE_ATTRIBUTES);
+    CHECK((attrs & FILE_ATTRIBUTE_READONLY) == 0);
+#endif
+}
+
+TEST_CASE("a published file is not removed with an earlier backup") {
+    const auto dir = psd::test::make_temp_dir("backup_name");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    std::size_t readme_index = records.size();
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (record_named(records[index], "README.TXT;1")) {
+            readme_index = index;
+        }
+    }
+    REQUIRE(readme_index < records.size());
+    const std::string payload = "payload-kept\n";
+    auto extra = renamed_record(records[readme_index], "README.TXT.psd-newbak;1");
+    const auto extent = static_cast<std::uint32_t>(iso.size() / 2048U);
+    store_both(extra, 2, extent);
+    store_both(extra, 10, static_cast<std::uint32_t>(payload.size()));
+    records.push_back(std::move(extra));
+    write_records(iso, root_lba(iso), records);
+    append_sectors(iso, std::vector<std::uint8_t>(payload.begin(), payload.end()));
+    const auto image = dir / "named.iso";
+    psd::test::must(psd::write_binary_file(image, iso));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(image, out, {}));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    std::string host;
+    for (const auto& file : manifest.files) {
+        if (file.iso_path.find("psd-newbak") != std::string::npos) {
+            host = file.host_path;
+        }
+    }
+    REQUIRE_FALSE(host.empty());
+    const auto payload_path = out / std::filesystem::path(host);
+    CHECK(psd::test::must(psd::read_binary_file(payload_path)) == std::vector<std::uint8_t>(payload.begin(), payload.end()));
+    std::filesystem::remove(payload_path);
+    const std::string edited = "pending edit\n";
+    psd::test::must(psd::write_binary_file(out / "files" / "README.TXT", std::vector<std::uint8_t>(edited.begin(), edited.end())));
+    const std::string kept = "leave this note\n";
+    psd::test::must(psd::write_binary_file(out / "keep.txt", std::vector<std::uint8_t>(kept.begin(), kept.end())));
+    psd::test::must(psd::extract_disc(image, out, {}));
+    CHECK(psd::test::must(psd::read_binary_file(payload_path)) == std::vector<std::uint8_t>(payload.begin(), payload.end()));
+    const auto readme = psd::test::must(psd::read_binary_file(out / "files" / "README.TXT"));
+    CHECK(std::string(readme.begin(), readme.end()) == "alias-body\n");
+    const auto note = psd::test::must(psd::read_binary_file(out / "keep.txt"));
+    CHECK(std::string(note.begin(), note.end()) == kept);
+    CHECK_FALSE(std::filesystem::exists(payload_path.string() + "-0"));
+    CHECK_FALSE(reserved_name_left(out));
+}
+
+TEST_CASE("a read-only manifest is left untouched") {
+    const auto dir = psd::test::make_temp_dir("readonly_manifest");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    const auto manifest_path = out / "disc.json";
+    const auto before = psd::test::must(psd::read_binary_file(manifest_path));
+    auto edited = psd::test::must(psd::load_manifest(manifest_path));
+    edited.catalog = "2109876543210";
+    {
+        ReadOnlyFile read_only(manifest_path);
+        REQUIRE(read_only.active());
+        const auto failed = psd::save_manifest(edited, manifest_path);
+        CHECK_FALSE(failed.ok());
+        CHECK(failed.message().find("read-only") != std::string::npos);
+        CHECK(read_only.active());
+        CHECK(psd::test::must(psd::read_binary_file(manifest_path)) == before);
+        CHECK_FALSE(std::filesystem::exists(manifest_path.string() + ".psd-newbak"));
+        read_only.clear();
+        REQUIRE_FALSE(read_only.active());
+    }
+    psd::test::must(psd::save_manifest(edited, manifest_path));
+    const auto loaded = psd::test::must(psd::load_manifest(manifest_path));
+    CHECK(loaded.catalog == "2109876543210");
+    CHECK(psd::test::must(psd::read_binary_file(manifest_path)) != before);
+    CHECK_FALSE(std::filesystem::exists(manifest_path.string() + ".psd-newbak"));
+#ifdef _WIN32
+    const auto attrs = GetFileAttributesW(manifest_path.c_str());
+    CHECK(attrs != INVALID_FILE_ATTRIBUTES);
+    CHECK((attrs & FILE_ATTRIBUTE_READONLY) == 0);
+#endif
+}
+
+#ifdef _WIN32
+TEST_CASE("a locked unicode output restores the previous files") {
+    const auto dir = psd::test::make_temp_dir("unicode_rollback");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto root = dir / L"\u62BD\u51FA";
+    std::filesystem::create_directories(root);
+    const auto out = root / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    psd::test::must(psd::build_disc(out / "disc.json", root / "release"));
+    const auto bin = root / "release.bin";
+    const auto cue = root / "release.cue";
+    const auto before_bin = psd::test::must(psd::sha256_file(bin));
+    const auto before_cue = psd::test::must(psd::sha256_file(cue));
+    auto readme = psd::test::must(psd::read_binary_file(out / "files" / "README.TXT"));
+    readme[0] = static_cast<std::uint8_t>('Q');
+    psd::test::must(psd::write_binary_file(out / "files" / "README.TXT", readme));
+    const auto locked = CreateFileW(cue.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(locked != INVALID_HANDLE_VALUE);
+    const auto failed = psd::build_disc(out / "disc.json", root / "release");
+    CloseHandle(locked);
+    CHECK_FALSE(failed.ok());
+    CHECK(psd::test::must(psd::sha256_file(bin)) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(cue)) == before_cue);
+    CHECK_FALSE(std::filesystem::exists(root / ".psd-backup"));
+
+    const auto manifest_path = out / "disc.json";
+    const auto manifest_hash = psd::test::must(psd::sha256_file(manifest_path));
+    const auto kept = psd::test::must(psd::read_binary_file(out / "files" / "README.TXT"));
+    const auto manifest_lock = CreateFileW(manifest_path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(manifest_lock != INVALID_HANDLE_VALUE);
+    const auto extract_failed = psd::extract_disc(disc.cue_path, out, {});
+    CloseHandle(manifest_lock);
+    CHECK_FALSE(extract_failed.ok());
+    CHECK(psd::test::must(psd::sha256_file(manifest_path)) == manifest_hash);
+    CHECK(psd::test::must(psd::read_binary_file(out / "files" / "README.TXT")) == kept);
+    CHECK_FALSE(std::filesystem::exists(out / ".psd-backup"));
+}
+#endif

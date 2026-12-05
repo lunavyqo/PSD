@@ -349,6 +349,9 @@ Result<void> save_manifest(const DiscManifest& manifest, const std::filesystem::
             if (std::filesystem::is_directory(path, error)) {
                 return Error{"refusing to replace directory " + path.string()};
             }
+            if (is_read_only_file(path)) {
+                return Error{"refusing to replace read-only file " + path.string()};
+            }
         }
         if (path.has_parent_path()) {
             std::error_code error;

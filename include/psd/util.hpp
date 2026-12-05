@@ -24,6 +24,9 @@ namespace psd {
 [[nodiscard]] Result<std::filesystem::path> find_unused_name(const std::filesystem::path& path,
                                                             std::string_view first_suffix,
                                                             std::string_view numbered_suffix);
+[[nodiscard]] bool is_read_only_file(const std::filesystem::path& path);
+[[nodiscard]] Result<std::filesystem::path> create_private_directory(const std::filesystem::path& parent,
+                                                                    const std::vector<std::filesystem::path>& avoid);
 [[nodiscard]] Result<void> append_binary_file(const std::filesystem::path& path, std::span<const std::uint8_t> data);
 
 [[nodiscard]] std::string trim_copy(std::string_view text);
