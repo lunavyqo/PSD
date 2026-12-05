@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            compiler: clang++
+            link: "-static"
+            exe: build/release/psd.exe
+            asset: psd.exe
+          - os: ubuntu-24.04
+            compiler: g++
+            link: "-static-libstdc++ -static-libgcc"
+            exe: build/release/psd
+            asset: psd-linux-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM-MinGW
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "llvm-mingw"
+          $zip = Join-Path $env:RUNNER_TEMP "llvm-mingw.zip"
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20260616/llvm-mingw-20260616-ucrt-x86_64.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $root
+          $bin = Join-Path (Get-ChildItem $root -Directory | Select-Object -First 1).FullName "bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          $ninjaZip = Join-Path $env:RUNNER_TEMP "ninja.zip"
+          $ninja = Join-Path $env:RUNNER_TEMP "ninja"
+          Invoke-WebRequest -Uri "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-win.zip" -OutFile $ninjaZip
+          Expand-Archive $ninjaZip -DestinationPath $ninja
+          Add-Content -Path $env:GITHUB_PATH -Value $ninja
+
+      - name: Install Ninja
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build g++
+
+      - name: Build and test
+        shell: bash
+        run: |
+          cmake -S . -B build/release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER="${{ matrix.compiler }}" \
+            -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.link }}"
+          cmake --build build/release --target psd psd_tests
+          ./build/release/psd_tests${{ runner.os == 'Windows' && '.exe' || '' }}
+
+      - name: Stage executable
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "${{ matrix.exe }}" "dist/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum psd.exe psd-linux-x64 > SHA256SUMS
+
+      - name: Publish
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            psd.exe \
+            psd-linux-x64 \
+            SHA256SUMS \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
