@@ -39,6 +39,8 @@ TEST_CASE("manifest save and load preserve the disc description") {
     manifest.boot.exe.initial_pc = 0x80012340U;
     manifest.boot.exe.text_size = 2500;
     manifest.boot.exe.region_marker = "Sony Computer Entertainment Inc. for North America area";
+    manifest.boot.exe.file_size = 4224;
+    manifest.boot.exe.trailing_bytes = 128;
 
     psd::ManifestTrack track;
     track.number = 2;
@@ -121,6 +123,8 @@ TEST_CASE("manifest save and load preserve the disc description") {
     CHECK(loaded.boot.extra[0].first == "REGION");
     CHECK(loaded.boot.exe.load_addr == 0x80010000U);
     CHECK(loaded.boot.exe.text_size == 2500);
+    CHECK(loaded.boot.exe.file_size == 4224);
+    CHECK(loaded.boot.exe.trailing_bytes == 128);
     REQUIRE(loaded.tracks.size() == 1);
     CHECK(loaded.tracks[0].index00 == "00:01:04");
     CHECK(loaded.tracks[0].pregap_sectors == 5);

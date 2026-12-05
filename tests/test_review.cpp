@@ -2492,3 +2492,19 @@ TEST_CASE("an edited audio track wins and a pcm boot target is not an executable
     CHECK_FALSE(span_only.ok());
     CHECK(span_only.message().find("edit the track file") != std::string::npos);
 }
+
+TEST_CASE("an extracted executable keeps its file length") {
+    const auto dir = psd::test::make_temp_dir("exe_length");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    const auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    CHECK(manifest.boot.has_exe);
+    CHECK(manifest.boot.exe.file_size == disc.exe_size);
+    CHECK(manifest.boot.exe.file_size == 2048U + manifest.boot.exe.text_size + manifest.boot.exe.trailing_bytes);
+    const auto copy = dir / "copy.json";
+    psd::test::must(psd::save_manifest(manifest, copy));
+    const auto loaded = psd::test::must(psd::load_manifest(copy));
+    CHECK(loaded.boot.exe.file_size == manifest.boot.exe.file_size);
+    CHECK(loaded.boot.exe.trailing_bytes == manifest.boot.exe.trailing_bytes);
+}
