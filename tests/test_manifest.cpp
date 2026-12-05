@@ -33,14 +33,16 @@ TEST_CASE("manifest save and load preserve the disc description") {
     manifest.boot.event = 0x10;
     manifest.boot.stack = 0x801FFF00U;
     manifest.boot.extra.emplace_back("REGION", "NTSC");
+    const std::string title("\x93\x8c\x8e\x96", 4);
+    manifest.boot.extra.emplace_back("TITLE", title);
     manifest.boot.has_exe = true;
     manifest.boot.exe_iso_path = "SLUS_009.99";
     manifest.boot.exe.load_addr = 0x80010000U;
     manifest.boot.exe.initial_pc = 0x80012340U;
     manifest.boot.exe.text_size = 2500;
-    manifest.boot.exe.region_marker = "Sony Computer Entertainment Inc. for North America area";
     manifest.boot.exe.file_size = 4224;
     manifest.boot.exe.trailing_bytes = 128;
+    manifest.boot.exe.region_marker = "Sony Computer Entertainment Inc. for North America area";
 
     psd::ManifestTrack track;
     track.number = 2;
@@ -119,8 +121,11 @@ TEST_CASE("manifest save and load preserve the disc description") {
     CHECK(loaded.boot.boot_path == "SLUS_009.99");
     REQUIRE(loaded.boot.tcb.has_value());
     CHECK(*loaded.boot.tcb == 4);
-    CHECK(loaded.boot.extra.size() == 1);
+    CHECK(loaded.boot.extra.size() == 2);
     CHECK(loaded.boot.extra[0].first == "REGION");
+    CHECK(loaded.boot.extra[0].second == "NTSC");
+    CHECK(loaded.boot.extra[1].first == "TITLE");
+    CHECK(loaded.boot.extra[1].second == title);
     CHECK(loaded.boot.exe.load_addr == 0x80010000U);
     CHECK(loaded.boot.exe.text_size == 2500);
     CHECK(loaded.boot.exe.file_size == 4224);
@@ -144,6 +149,10 @@ TEST_CASE("manifest save and load preserve the disc description") {
     const auto again = dir / "disc-again.json";
     psd::test::must(psd::save_manifest(loaded, again));
     CHECK(psd::test::must(psd::read_binary_file(path)) == psd::test::must(psd::read_binary_file(again)));
+    const auto saved = psd::test::must(psd::read_binary_file(path));
+    const std::string json(saved.begin(), saved.end());
+    CHECK(json.find('\x93') == std::string::npos);
+    CHECK(json.find("938c8e96") != std::string::npos);
 }
 
 TEST_CASE("manifest load rejects an unknown schema") {
