@@ -2198,3 +2198,37 @@ TEST_CASE("a Shift-JIS system config value survives extraction") {
         CHECK(psd::test::must(psd::read_binary_file(rebuilt)) == iso);
     }
 }
+
+TEST_CASE("a shrunk xa file keeps the end marker on its new last sector") {
+    const auto dir = psd::test::make_temp_dir("xa_eof");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    psd::ManifestFile* executable = nullptr;
+    for (auto& file : manifest.files) {
+        if (file.iso_path == "SLUS_009.99") {
+            executable = &file;
+        }
+    }
+    REQUIRE(executable != nullptr);
+    REQUIRE(executable->sector_count >= 2);
+    auto host = psd::test::must(psd::read_binary_file(out / executable->host_path));
+    REQUIRE(host.size() > 4096U);
+    host.resize(4096U);
+    psd::test::must(psd::write_binary_file(out / executable->host_path, host));
+    executable->submode_body = 0x08;
+    executable->submode_last = 0x89;
+    executable->overrides.clear();
+    executable->overrides.push_back(psd::SubheaderOverride{0, psd::SubheaderSpec{0, 0, 0x08, 0}});
+    executable->overrides.push_back(psd::SubheaderOverride{1, psd::SubheaderSpec{0, 0, 0x09, 0}});
+    psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "rebuilt"));
+    const auto image = psd::test::must(psd::read_binary_file(std::filesystem::path(rebuilt).replace_extension(".bin")));
+    const auto first = static_cast<std::size_t>(executable->lba) * psd::kRawSectorSize;
+    const auto last = first + psd::kRawSectorSize;
+    CHECK(image[first + 18] == 0x08);
+    CHECK(image[first + 22] == 0x08);
+    CHECK(image[last + 18] == 0x89);
+    CHECK(image[last + 22] == 0x89);
+}

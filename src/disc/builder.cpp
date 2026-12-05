@@ -343,17 +343,26 @@ Result<void> patch_data_length(std::vector<std::uint8_t>& directory, std::uint32
 }
 
 SubheaderSpec subheader_at(const ManifestFile& file, std::uint32_t sector_index, std::uint32_t logical_sectors) {
+    SubheaderSpec subheader;
+    bool replaced = false;
     for (const auto& override_entry : file.overrides) {
         if (override_entry.sector_index == sector_index) {
-            return override_entry.subheader;
+            subheader = override_entry.subheader;
+            replaced = true;
+            break;
         }
     }
-    SubheaderSpec subheader;
-    subheader.file_num = file.file_num;
-    subheader.channel = file.channel;
-    subheader.coding_info = file.coding_info;
-    const auto last = logical_sectors == 0U ? 0U : logical_sectors - 1U;
-    subheader.submode = sector_index == last ? file.submode_last : file.submode_body;
+    if (!replaced) {
+        subheader.file_num = file.file_num;
+        subheader.channel = file.channel;
+        subheader.coding_info = file.coding_info;
+        const auto last = logical_sectors == 0U ? 0U : logical_sectors - 1U;
+        subheader.submode = sector_index == last ? file.submode_last : file.submode_body;
+    }
+    if (logical_sectors > 0U && sector_index + 1U == logical_sectors) {
+        const auto end_marks = static_cast<std::uint8_t>(file.submode_last & (kSubmodeEor | kSubmodeEof));
+        subheader.submode = static_cast<std::uint8_t>(subheader.submode | end_marks);
+    }
     return subheader;
 }
 
