@@ -1025,6 +1025,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
     struct WrittenSector {
         std::string path;
         std::vector<std::uint8_t> bytes;
+        std::vector<std::uint8_t> owned;
     };
     std::map<std::uint32_t, WrittenSector> agreed;
 
@@ -1082,7 +1083,8 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
                     if (uses != shared_uses.end() && uses->second > 1) {
                         const auto found = agreed.find(lba);
                         if (found == agreed.end()) {
-                            agreed.emplace(lba, WrittenSector{file.iso_path, std::vector<std::uint8_t>(sector.begin(), sector.end())});
+                            agreed.emplace(lba, WrittenSector{file.iso_path, std::vector<std::uint8_t>(sector.begin(), sector.end()),
+                                                              std::vector<std::uint8_t>(sector.size(), 1)});
                         } else if (found->second.bytes.size() != sector.size() ||
                                    std::memcmp(found->second.bytes.data(), sector.data(), sector.size()) != 0) {
                             return Error{file.iso_path + " and " + found->second.path + " disagree at LBA " + std::to_string(lba)};
@@ -1127,10 +1129,30 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
                 if (uses != shared_uses.end() && uses->second > 1) {
                     const auto found = agreed.find(lba);
                     if (found == agreed.end()) {
-                        agreed.emplace(lba, WrittenSector{file.iso_path, std::vector<std::uint8_t>(user.begin(), user.end())});
-                    } else if (found->second.bytes.size() != user.size() ||
-                               std::memcmp(found->second.bytes.data(), user.data(), user.size()) != 0) {
-                        return Error{file.iso_path + " and " + found->second.path + " disagree at LBA " + std::to_string(lba)};
+                        WrittenSector sector;
+                        sector.path = file.iso_path;
+                        sector.bytes.assign(user.begin(), user.end());
+                        sector.owned.assign(user.size(), 0);
+                        for (std::uint32_t byte = 0; byte < filled && byte < sector.owned.size(); ++byte) {
+                            sector.owned[byte] = 1;
+                        }
+                        agreed.emplace(lba, std::move(sector));
+                    } else {
+                        auto& prior = found->second;
+                        if (prior.bytes.size() != user.size() || prior.owned.size() != user.size()) {
+                            return Error{file.iso_path + " and " + prior.path + " disagree at LBA " + std::to_string(lba)};
+                        }
+                        for (std::uint32_t byte = 0; byte < filled; ++byte) {
+                            if (prior.owned[byte] != 0) {
+                                if (prior.bytes[byte] != user[byte]) {
+                                    return Error{file.iso_path + " and " + prior.path + " disagree at LBA " + std::to_string(lba)};
+                                }
+                            } else {
+                                prior.bytes[byte] = user[byte];
+                                prior.owned[byte] = 1;
+                            }
+                        }
+                        std::memcpy(user.data(), prior.bytes.data(), user.size());
                     }
                 }
                 PSD_TRY(write_encoded_sector(*data_bin, iso_base, manifest.raw_2352, sector_mode, lba, user,

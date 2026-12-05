@@ -2232,3 +2232,43 @@ TEST_CASE("a shrunk xa file keeps the end marker on its new last sector") {
     CHECK(image[last + 18] == 0x89);
     CHECK(image[last + 22] == 0x89);
 }
+
+TEST_CASE("cooked files can share a sector outside their common bytes") {
+    const auto dir = psd::test::make_temp_dir("cooked_overlap");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    psd::ManifestFile* readme = nullptr;
+    for (auto& file : manifest.files) {
+        if (file.iso_path == "README.TXT") {
+            readme = &file;
+        }
+    }
+    REQUIRE(readme != nullptr);
+    REQUIRE(readme->extents.size() == 1);
+    auto longer = *readme;
+    longer.iso_path = "LONG.BIN";
+    longer.raw_identifier = "LONG.BIN;1";
+    longer.host_path = "files/LONG.BIN";
+    longer.alias_of.clear();
+    longer.size = 80;
+    longer.extents.front().data_length = 80;
+    auto body = psd::test::must(psd::read_binary_file(out / readme->host_path));
+    body.resize(80, 0);
+    body[20] = static_cast<std::uint8_t>('Z');
+    psd::test::must(psd::write_binary_file(out / longer.host_path, body));
+    manifest.files.push_back(longer);
+    psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "rebuilt"));
+    const auto image = psd::test::must(psd::read_binary_file(std::filesystem::path(rebuilt).replace_extension(".bin")));
+    const auto at = static_cast<std::size_t>(readme->lba) * psd::kRawSectorSize + 24U;
+    CHECK(image[at + 20] == static_cast<std::uint8_t>('Z'));
+    CHECK(image[at] == body[0]);
+
+    body[0] = static_cast<std::uint8_t>('Q');
+    psd::test::must(psd::write_binary_file(out / longer.host_path, body));
+    const auto conflict = psd::build_disc(out / "disc.json", dir / "rebuilt");
+    CHECK_FALSE(conflict.ok());
+    CHECK(conflict.message().find("disagree") != std::string::npos);
+}
