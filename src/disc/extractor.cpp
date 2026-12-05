@@ -1474,13 +1474,15 @@ Result<DiscSummary> inspect_disc(const std::filesystem::path& input, bool verify
         use_psx_exe_fallback(manifest);
     }
     if (const auto* file = boot_file(manifest)) {
-        PSD_TRY_ASSIGN(bytes, read_logical_payload(disc, *file));
-        auto parsed = parse_psx_exe_header(bytes);
-        if (parsed) {
-            manifest.boot.has_exe = true;
-            manifest.boot.exe = std::move(parsed.value());
-            manifest.boot.exe_sha256 = sha256_bytes(bytes);
-            manifest.boot.exe_iso_path = file->iso_path;
+        auto bytes = read_logical_payload(disc, *file);
+        if (bytes) {
+            auto parsed = parse_psx_exe_header(bytes.value());
+            if (parsed) {
+                manifest.boot.has_exe = true;
+                manifest.boot.exe = std::move(parsed.value());
+                manifest.boot.exe_sha256 = sha256_bytes(bytes.value());
+                manifest.boot.exe_iso_path = file->iso_path;
+            }
         }
     }
     return summary_from(manifest, scan);
@@ -1532,18 +1534,18 @@ Result<DiscSummary> extract_disc(const std::filesystem::path& input,
     }
     if (const auto* file = boot_file(manifest)) {
         const auto host = file->alias_of.empty() ? file->host_path : file->alias_of;
-        PSD_TRY_ASSIGN(bytes, read_logical_payload(disc, *file));
-        auto parsed = parse_psx_exe_header(bytes);
-        if (parsed) {
+        auto bytes = read_logical_payload(disc, *file);
+        auto parsed = bytes ? parse_psx_exe_header(bytes.value()) : Result<PsxExeInfo>{Error{"boot file is not readable"}};
+        if (bytes && parsed) {
             manifest.boot.has_exe = true;
             manifest.boot.exe = std::move(parsed.value());
-            manifest.boot.exe_sha256 = sha256_bytes(bytes);
+            manifest.boot.exe_sha256 = sha256_bytes(bytes.value());
             manifest.boot.exe_iso_path = file->iso_path;
             if (options.emit_splat) {
                 std::string splat_target(host);
                 if (file->extraction_mode == "raw_2352") {
                     splat_target = "meta/boot.exe";
-                    PSD_TRY(write_binary_file(staging_tree.path / splat_target, bytes));
+                    PSD_TRY(write_binary_file(staging_tree.path / splat_target, bytes.value()));
                 }
                 const auto yaml = format_splat_starter_yaml(manifest.boot.exe, splat_target, manifest.boot.exe_sha256);
                 std::vector<std::uint8_t> yaml_bytes(yaml.begin(), yaml.end());

@@ -2432,3 +2432,63 @@ TEST_CASE("playback metadata keeps a cooked image in a cue") {
     CHECK(mode_text.find("MODE2/2048") != std::string::npos);
     CHECK(psd::test::must(psd::sha256_file(std::filesystem::path(mode).replace_extension(".bin"))) == iso_hash);
 }
+
+TEST_CASE("an edited audio track wins and a pcm boot target is not an executable") {
+    const auto dir = psd::test::make_temp_dir("audio_owner");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto image = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto record = find_record(image, "MUSIC.XA;1");
+    const auto directory_lba = static_cast<std::uint32_t>(record / psd::kRawSectorSize);
+    const auto target = disc.data_sectors + disc.audio_pregap_sectors;
+    store_both(image, record + 2, target);
+    store_both(image, record + 10, psd::kRawSectorSize);
+    const std::string name = "TRACK.DA;1";
+    std::memcpy(image.data() + record + 33, name.data(), name.size());
+    image[record + 48] = 0x45;
+    image[record + 49] = 0x55;
+    refresh_mode2(image, directory_lba);
+    const auto cnf = find_record(image, "SYSTEM.CNF;1");
+    const auto cnf_lba = little_endian(image, cnf + 2);
+    const std::string boot = "BOOT = cdrom:\\TRACK.DA;1\n";
+    const auto cnf_at = static_cast<std::size_t>(cnf_lba) * psd::kRawSectorSize + 24U;
+    REQUIRE(boot.size() < 2048U);
+    std::fill(image.begin() + static_cast<std::ptrdiff_t>(cnf_at),
+              image.begin() + static_cast<std::ptrdiff_t>(cnf_at + 2048U), 0);
+    std::copy(boot.begin(), boot.end(), image.begin() + static_cast<std::ptrdiff_t>(cnf_at));
+    refresh_mode2(image, cnf_lba);
+    const auto patched = dir / "patched";
+    std::filesystem::create_directories(patched);
+    std::filesystem::copy_file(disc.cue_path, patched / disc.cue_path.filename());
+    psd::test::must(psd::write_binary_file(patched / disc.bin_path.filename(), image));
+    const auto summary = psd::test::must(psd::inspect_disc(patched / disc.cue_path.filename(), false));
+    CHECK_FALSE(summary.has_exe);
+    const auto out = dir / "out";
+    const auto extracted = psd::test::must(psd::extract_disc(patched / disc.cue_path.filename(), out, {}));
+    CHECK_FALSE(extracted.has_exe);
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    std::string track_host;
+    for (const auto& track : manifest.tracks) {
+        if (!track.is_data) {
+            track_host = track.host_file;
+        }
+    }
+    REQUIRE_FALSE(track_host.empty());
+    auto track = psd::test::must(psd::read_binary_file(out / track_host));
+    REQUIRE_FALSE(track.empty());
+    track[0] = static_cast<std::uint8_t>(track[0] ^ 0x5AU);
+    psd::test::must(psd::write_binary_file(out / track_host, track));
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "rebuilt"));
+    const auto rebuilt_image = psd::test::must(psd::read_binary_file(std::filesystem::path(rebuilt).replace_extension(".bin")));
+    const auto audio_at = static_cast<std::size_t>(disc.data_sectors) * psd::kRawSectorSize;
+    CHECK(rebuilt_image[audio_at] == track[0]);
+
+    track[0] = static_cast<std::uint8_t>(track[0] ^ 0x5AU);
+    psd::test::must(psd::write_binary_file(out / track_host, track));
+    auto span = psd::test::must(psd::read_binary_file(out / "files" / "TRACK.DA"));
+    REQUIRE_FALSE(span.empty());
+    span[0] = static_cast<std::uint8_t>(span[0] ^ 0x5AU);
+    psd::test::must(psd::write_binary_file(out / "files" / "TRACK.DA", span));
+    const auto span_only = psd::build_disc(out / "disc.json", dir / "rebuilt");
+    CHECK_FALSE(span_only.ok());
+    CHECK(span_only.message().find("edit the track file") != std::string::npos);
+}
