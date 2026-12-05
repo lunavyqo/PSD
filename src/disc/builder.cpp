@@ -27,12 +27,6 @@ struct OpenBin {
     std::fstream stream;
 };
 
-struct StoredRange {
-    std::uint64_t start = 0;
-    std::uint64_t end = 0;
-    std::uint32_t number = 0;
-};
-
 struct TemporaryOutputs {
     std::vector<std::filesystem::path> paths;
     ~TemporaryOutputs() {
@@ -53,6 +47,11 @@ Result<void> refuse_directory(const std::filesystem::path& path) {
         return Error{"refusing to replace directory " + path_to_utf8(path)};
     }
     return {};
+}
+
+bool same_saved_lead(const ManifestTrack& track, const ManifestTrack& owner) {
+    return track.file_lead_bytes != 0 && track.file_lead_bytes == owner.file_lead_bytes &&
+           track.file_lead_file == owner.file_lead_file;
 }
 
 struct StagedOutput {
@@ -179,6 +178,118 @@ Result<std::uint32_t> track_start_sectors(const ManifestTrack& track) {
         return Error{"track " + std::to_string(track.number) + " is missing INDEX 01"};
     }
     return cue_msf_to_sectors(track.index01);
+}
+
+Result<void> validate_file_layout(const DiscManifest& manifest, bool standalone_iso) {
+    struct Piece {
+        const ManifestTrack* track = nullptr;
+        std::uint64_t start = 0;
+        std::uint64_t end = 0;
+    };
+    std::map<int, std::vector<Piece>> groups;
+    std::vector<std::uint32_t> seen_numbers;
+    std::vector<int> opened_groups;
+    for (const auto& track : manifest.tracks) {
+        if (standalone_iso && !track.is_data) {
+            continue;
+        }
+        if (track.number < 1U || track.number > 99U) {
+            return Error{"invalid track number " + std::to_string(track.number)};
+        }
+        if (!track.pregap_command.empty()) {
+            PSD_TRY(cue_msf_to_sectors(track.pregap_command));
+        }
+        if (!track.postgap_command.empty()) {
+            PSD_TRY(cue_msf_to_sectors(track.postgap_command));
+        }
+        PSD_TRY_ASSIGN(declared_size, sector_size_for_track_type(track.type));
+        if (declared_size != track.sector_size) {
+            return Error{"mixed sector sizes inside one cue FILE are not supported"};
+        }
+        if (track.index01.empty()) {
+            return Error{"track " + std::to_string(track.number) + " is missing INDEX 01"};
+        }
+        if (std::find(seen_numbers.begin(), seen_numbers.end(), track.number) != seen_numbers.end()) {
+            return Error{"duplicate cue track number " + std::to_string(track.number)};
+        }
+        seen_numbers.push_back(track.number);
+        if (opened_groups.empty() || opened_groups.back() != track.file_group) {
+            if (std::find(opened_groups.begin(), opened_groups.end(), track.file_group) != opened_groups.end()) {
+                return Error{"track " + std::to_string(track.number) + " reopens a file after another file"};
+            }
+            opened_groups.push_back(track.file_group);
+        }
+        if (track.sector_size == 0) {
+            return Error{"track " + std::to_string(track.number) + " has no sector size"};
+        }
+        PSD_TRY_ASSIGN(start_sectors, track_start_sectors(track));
+        const auto start = static_cast<std::uint64_t>(start_sectors);
+        const auto end = start + static_cast<std::uint64_t>(track.sector_count);
+        if (end > 0xFFFFFFFFULL) {
+            return Error{"track " + std::to_string(track.number) + " extends past the end of a file"};
+        }
+        if (static_cast<std::uint64_t>(track.pregap_sectors) > static_cast<std::uint64_t>(track.sector_count)) {
+            return Error{"cue indexes for track " + std::to_string(track.number) + " are inconsistent"};
+        }
+        PSD_TRY_ASSIGN(index01, cue_msf_to_sectors(track.index01));
+        const auto index = static_cast<std::uint64_t>(index01);
+        if (index < start || index > end) {
+            return Error{"cue indexes for track " + std::to_string(track.number) + " are inconsistent"};
+        }
+        std::vector<std::uint32_t> extra_seen;
+        for (const auto& extra : track.extra_indexes) {
+            if (extra.number < 2U || extra.number > 99U ||
+                std::find(extra_seen.begin(), extra_seen.end(), extra.number) != extra_seen.end()) {
+                return Error{"invalid cue index number " + std::to_string(extra.number)};
+            }
+            extra_seen.push_back(extra.number);
+            PSD_TRY_ASSIGN(extra_at, cue_msf_to_sectors(extra.msf));
+            if (static_cast<std::uint64_t>(extra_at) < index || static_cast<std::uint64_t>(extra_at) > end) {
+                return Error{"cue indexes for track " + std::to_string(track.number) + " are inconsistent"};
+            }
+        }
+        if (track.is_data && static_cast<std::uint64_t>(track.pregap_sectors) +
+                                     static_cast<std::uint64_t>(manifest.total_data_sectors) !=
+                                 static_cast<std::uint64_t>(track.sector_count)) {
+            return Error{"track " + std::to_string(track.number) + " does not match the data track"};
+        }
+        groups[track.file_group].push_back(Piece{&track, start, end});
+    }
+    for (const auto& [group, pieces] : groups) {
+        (void)group;
+        if (pieces.empty() || pieces.front().track == nullptr) {
+            continue;
+        }
+        const auto& first = *pieces.front().track;
+        const auto prefix = pieces.front().start * static_cast<std::uint64_t>(first.sector_size);
+        if (first.file_lead_bytes != prefix) {
+            if (first.file_lead_bytes == 0) {
+                return Error{"track " + std::to_string(first.number) +
+                             " is missing the bytes before its first index; extract the disc again"};
+            }
+            return Error{"file lead does not match the bytes before track " + std::to_string(first.number)};
+        }
+        for (std::size_t index = 1; index < pieces.size(); ++index) {
+            const auto& piece = pieces[index];
+            const auto& previous = pieces[index - 1U];
+            if (piece.track->sector_size != first.sector_size) {
+                return Error{"a rebuilt FILE mixes sector sizes"};
+            }
+            if (piece.track->file_lead_bytes != 0 && !same_saved_lead(*piece.track, first)) {
+                return Error{"file lead for track " + std::to_string(piece.track->number) + " overlaps track " +
+                             std::to_string(first.number)};
+            }
+            if (piece.start < previous.end) {
+                return Error{"track " + std::to_string(piece.track->number) + " overlaps track " +
+                             std::to_string(previous.track->number)};
+            }
+            if (piece.start > previous.end) {
+                return Error{"track " + std::to_string(piece.track->number) + " does not continue from track " +
+                             std::to_string(previous.track->number)};
+            }
+        }
+    }
+    return {};
 }
 
 Result<void> write_at(std::fstream& stream, std::uint64_t offset, std::span<const std::uint8_t> data) {
@@ -340,14 +451,21 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         return Error{"manifest does not contain a track"};
     }
     const ManifestTrack* data_track = nullptr;
+    std::size_t data_tracks = 0;
     for (const auto& track : manifest.tracks) {
-        if (track.is_data) {
+        if (!track.is_data) {
+            continue;
+        }
+        ++data_tracks;
+        if (data_track == nullptr) {
             data_track = &track;
-            break;
         }
     }
-    if (data_track == nullptr) {
+    if (data_tracks == 0) {
         return Error{"manifest does not contain a data track"};
+    }
+    if (data_tracks != 1) {
+        return Error{"manifest contains more than one data track"};
     }
     if (manifest.raw_2352 && data_track->sector_size != kRawSectorSize) {
         return Error{"raw manifest data track is not 2352 bytes per sector"};
@@ -454,18 +572,6 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         dirty[dirty_sector] = 1;
     }
 
-    std::vector<int> seen_groups;
-    for (const auto& track : manifest.tracks) {
-        if (std::find(seen_groups.begin(), seen_groups.end(), track.file_group) != seen_groups.end()) {
-            continue;
-        }
-        seen_groups.push_back(track.file_group);
-        PSD_TRY_ASSIGN(lead_start, track_start_sectors(track));
-        if (lead_start > 0 && track.file_lead_bytes == 0) {
-            return Error{"track " + std::to_string(track.number) +
-                         " is missing the bytes before its first index; extract the disc again"};
-        }
-    }
     bool extra_audio = false;
     for (const auto& track : manifest.tracks) {
         if (!track.is_data) {
@@ -476,6 +582,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
                                   data_track->file_lead_bytes > 0 || !data_track->pregap_command.empty() ||
                                   !data_track->postgap_command.empty();
     const bool standalone_iso = manifest.source_format == "iso_2048" && !layout_needs_cue;
+    PSD_TRY(validate_file_layout(manifest, standalone_iso));
     std::filesystem::path prefix = output;
     std::filesystem::path cue_path;
     if (standalone_iso) {
@@ -497,7 +604,6 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         }
     }
 
-    std::map<int, std::vector<StoredRange>> stored_ranges;
     std::vector<OpenBin> bins;
     for (const auto& track : manifest.tracks) {
         if (standalone_iso && !track.is_data) {
@@ -510,25 +616,16 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
                 return Error{"track " + std::to_string(track.number) + " indexes do not match its pregap"};
             }
         }
-        const auto end = start + track.sector_count;
-        const auto range_start = static_cast<std::uint64_t>(start);
-        const auto range_end = range_start + static_cast<std::uint64_t>(track.sector_count);
-        if (track.file_lead_bytes > range_start * static_cast<std::uint64_t>(track.sector_size)) {
-            return Error{"file lead overlaps track " + std::to_string(track.number)};
+        const auto end = static_cast<std::uint64_t>(start) + track.sector_count;
+        if (end > 0xFFFFFFFFULL) {
+            return Error{"track " + std::to_string(track.number) + " extends past the end of a file"};
         }
-        auto& ranges = stored_ranges[track.file_group];
-        for (const auto& other : ranges) {
-            if (range_start < other.end && other.start < range_end) {
-                return Error{"track " + std::to_string(track.number) + " overlaps track " + std::to_string(other.number)};
-            }
-        }
-        ranges.push_back(StoredRange{range_start, range_end, track.number});
         auto* existing = find_group(bins, track.file_group);
         if (existing == nullptr) {
             OpenBin created;
             created.group = track.file_group;
             created.sector_size = track.sector_size;
-            created.sectors = end;
+            created.sectors = static_cast<std::uint32_t>(end);
             created.contains_data = track.is_data;
             bins.push_back(std::move(created));
         } else {
@@ -536,7 +633,7 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
                 return Error{"a rebuilt FILE mixes sector sizes"};
             }
             if (end > existing->sectors) {
-                existing->sectors = end;
+                existing->sectors = static_cast<std::uint32_t>(end);
             }
             existing->contains_data = existing->contains_data || track.is_data;
         }
@@ -560,6 +657,15 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             bin.path = prefix;
             bin.path += std::string("_track") + (number < 10U ? "0" : "") + std::to_string(number) + ".bin";
         }
+    }
+    for (std::size_t left = 0; left < bins.size(); ++left) {
+        for (std::size_t right = left + 1U; right < bins.size(); ++right) {
+            if (bins[left].path == bins[right].path) {
+                return Error{"two rebuilt files would replace " + path_to_utf8(bins[left].path)};
+            }
+        }
+    }
+    for (auto& bin : bins) {
         if (bin.path.has_parent_path()) {
             std::error_code error;
             std::filesystem::create_directories(bin.path.parent_path(), error);
@@ -1074,8 +1180,24 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
         }
         PSD_TRY_ASSIGN(start, track_start_sectors(track));
         if (track.file_lead_bytes > 0) {
-            PSD_TRY_ASSIGN(lead_path, manifest_file(root, track.file_lead_file));
-            PSD_TRY(stream_file_at(bin->stream, 0, lead_path, track.file_lead_bytes, "file lead has the wrong size"));
+            const ManifestTrack* owner = nullptr;
+            for (const auto& candidate : manifest.tracks) {
+                if (standalone_iso && !candidate.is_data) {
+                    continue;
+                }
+                if (candidate.file_group == track.file_group) {
+                    owner = &candidate;
+                    break;
+                }
+            }
+            const bool duplicate = owner != nullptr && owner != &track && same_saved_lead(track, *owner);
+            if (owner != &track && !duplicate) {
+                return Error{"file lead for track " + std::to_string(track.number) + " overlaps an earlier track"};
+            }
+            if (!duplicate) {
+                PSD_TRY_ASSIGN(lead_path, manifest_file(root, track.file_lead_file));
+                PSD_TRY(stream_file_at(bin->stream, 0, lead_path, track.file_lead_bytes, "file lead has the wrong size"));
+            }
         }
         if (track.is_data) {
             if (track.pregap_sectors == 0) {

@@ -1917,3 +1917,237 @@ TEST_CASE("a locked unicode output restores the previous files") {
     CHECK_FALSE(std::filesystem::exists(out / ".psd-backup"));
 }
 #endif
+
+TEST_CASE("a file lead on a later track is rejected before the image is replaced") {
+    const auto dir = psd::test::make_temp_dir("later_lead");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto before_bin = psd::test::must(psd::sha256_file(dir / "kept.bin"));
+    const auto before_cue = psd::test::must(psd::sha256_file(dir / "kept.cue"));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    bool armed = false;
+    for (auto& track : manifest.tracks) {
+        if (track.is_data) {
+            continue;
+        }
+        const auto bytes = static_cast<std::size_t>(17U) * track.sector_size;
+        track.file_lead_bytes = bytes;
+        track.file_lead_file = "tracks/saved-prefix.bin";
+        psd::test::must(psd::write_binary_file(out / "tracks" / "saved-prefix.bin", std::vector<std::uint8_t>(bytes, static_cast<std::uint8_t>('L'))));
+        armed = true;
+    }
+    REQUIRE(armed);
+    psd::test::must(psd::save_manifest(manifest, out / "lead.json"));
+    const auto built = psd::build_disc(out / "lead.json", dir / "kept");
+    CHECK_FALSE(built.ok());
+    CHECK(built.message().find("overlaps") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+}
+
+TEST_CASE("a gap between stored tracks is rejected before the image is replaced") {
+    const auto dir = psd::test::make_temp_dir("track_hole");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto before_bin = psd::test::must(psd::sha256_file(dir / "kept.bin"));
+    const auto before_cue = psd::test::must(psd::sha256_file(dir / "kept.cue"));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    bool shifted = false;
+    for (auto& track : manifest.tracks) {
+        if (track.is_data) {
+            continue;
+        }
+        const auto start = disc.data_sectors + 1U;
+        track.index00 = msf(start);
+        track.index01 = msf(start + track.pregap_sectors);
+        shifted = true;
+    }
+    REQUIRE(shifted);
+    psd::test::must(psd::save_manifest(manifest, out / "hole.json"));
+    const auto built = psd::build_disc(out / "hole.json", dir / "kept");
+    CHECK_FALSE(built.ok());
+    CHECK(built.message().find("does not continue") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+}
+
+TEST_CASE("a lengthened data track is rejected before the image is replaced") {
+    const auto dir = psd::test::make_temp_dir("long_data");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto before_bin = psd::test::must(psd::sha256_file(dir / "kept.bin"));
+    const auto before_cue = psd::test::must(psd::sha256_file(dir / "kept.cue"));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    std::uint32_t data_end = 0;
+    for (auto& track : manifest.tracks) {
+        if (!track.is_data) {
+            continue;
+        }
+        track.sector_count += 1U;
+        data_end = track.sector_count;
+    }
+    REQUIRE(data_end > 0U);
+    for (auto& track : manifest.tracks) {
+        if (track.is_data) {
+            continue;
+        }
+        track.index00 = msf(data_end);
+        track.index01 = msf(data_end + track.pregap_sectors);
+    }
+    psd::test::must(psd::save_manifest(manifest, out / "long.json"));
+    const auto built = psd::build_disc(out / "long.json", dir / "kept");
+    CHECK_FALSE(built.ok());
+    CHECK(built.message().find("does not match the data track") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+}
+
+TEST_CASE("an index past the end of its track is rejected before the image is replaced") {
+    const auto dir = psd::test::make_temp_dir("index_past_end");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto before_bin = psd::test::must(psd::sha256_file(dir / "kept.bin"));
+    const auto before_cue = psd::test::must(psd::sha256_file(dir / "kept.cue"));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    bool armed = false;
+    for (auto& track : manifest.tracks) {
+        if (track.is_data) {
+            continue;
+        }
+        track.pregap_sectors = track.sector_count + 1U;
+        track.index00 = msf(disc.data_sectors);
+        track.index01 = msf(disc.data_sectors + track.pregap_sectors);
+        armed = true;
+    }
+    REQUIRE(armed);
+    psd::test::must(psd::save_manifest(manifest, out / "index.json"));
+    const auto built = psd::build_disc(out / "index.json", dir / "kept");
+    CHECK_FALSE(built.ok());
+    CHECK(built.message().find("inconsistent") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+}
+
+TEST_CASE("a file group that resumes is rejected before the image is replaced") {
+    const auto dir = psd::test::make_temp_dir("reopen_group");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto raw = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto data_bytes = static_cast<std::size_t>(disc.data_sectors) * psd::kRawSectorSize;
+    REQUIRE(raw.size() > data_bytes);
+    const auto audio = std::vector<std::uint8_t>(raw.begin() + static_cast<std::ptrdiff_t>(data_bytes), raw.end());
+    auto music = audio;
+    music.insert(music.end(), audio.begin(), audio.end());
+    const auto layout = dir / "layout";
+    std::filesystem::create_directories(layout);
+    psd::test::must(psd::write_binary_file(layout / "data.bin", std::vector<std::uint8_t>(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(data_bytes))));
+    psd::test::must(psd::write_binary_file(layout / "music.bin", music));
+    const std::string cue_text = "FILE \"data.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+                                 "FILE \"music.bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 00 00:00:00\n    INDEX 01 " +
+                                 msf(disc.audio_pregap_sectors) + "\n  TRACK 03 AUDIO\n    INDEX 01 " + msf(disc.audio_sectors) + "\n";
+    const auto cue = layout / "disc.cue";
+    psd::test::must(psd::write_binary_file(cue, std::vector<std::uint8_t>(cue_text.begin(), cue_text.end())));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(cue, out, {}));
+    const auto kept = psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto report = psd::test::must(psd::verify_discs(cue, kept, 4));
+    CHECK(report.match);
+    const auto before_bin = psd::test::must(psd::sha256_file(dir / "kept.bin"));
+    const auto before_cue = psd::test::must(psd::sha256_file(dir / "kept.cue"));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    REQUIRE(manifest.tracks.size() == 3);
+    manifest.tracks[2].file_group = manifest.tracks[0].file_group;
+    manifest.tracks[2].index00.clear();
+    manifest.tracks[2].index01 = msf(disc.data_sectors);
+    psd::test::must(psd::save_manifest(manifest, out / "reopen.json"));
+    const auto built = psd::build_disc(out / "reopen.json", dir / "kept");
+    CHECK_FALSE(built.ok());
+    CHECK(built.message().find("reopens a file") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+}
+
+TEST_CASE("a cue the reader would reject is not published") {
+    const auto dir = psd::test::make_temp_dir("cue_reader");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto before_bin = psd::test::must(psd::sha256_file(dir / "kept.bin"));
+    const auto before_cue = psd::test::must(psd::sha256_file(dir / "kept.cue"));
+    auto missing_index = psd::test::must(psd::load_manifest(out / "disc.json"));
+    bool cleared = false;
+    for (auto& track : missing_index.tracks) {
+        if (track.is_data || track.index00.empty()) {
+            continue;
+        }
+        track.index01.clear();
+        cleared = true;
+    }
+    REQUIRE(cleared);
+    psd::test::must(psd::save_manifest(missing_index, out / "missing-index.json"));
+    const auto missing = psd::build_disc(out / "missing-index.json", dir / "kept");
+    CHECK_FALSE(missing.ok());
+    CHECK(missing.message().find("missing INDEX 01") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+
+    auto duplicated = psd::test::must(psd::load_manifest(out / "disc.json"));
+    REQUIRE(duplicated.tracks.size() >= 2);
+    duplicated.tracks[1].number = duplicated.tracks[0].number;
+    psd::test::must(psd::save_manifest(duplicated, out / "duplicate.json"));
+    const auto duplicate = psd::build_disc(out / "duplicate.json", dir / "kept");
+    CHECK_FALSE(duplicate.ok());
+    CHECK(duplicate.message().find("duplicate cue track number") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+
+    auto numbered = psd::test::must(psd::load_manifest(out / "disc.json"));
+    numbered.tracks.back().number = 100;
+    psd::test::must(psd::save_manifest(numbered, out / "number.json"));
+    const auto number = psd::build_disc(out / "number.json", dir / "kept");
+    CHECK_FALSE(number.ok());
+    CHECK(number.message().find("invalid track number 100") != std::string::npos);
+
+    auto postgap = psd::test::must(psd::load_manifest(out / "disc.json"));
+    postgap.tracks.front().postgap_command = "00:60:00";
+    psd::test::must(psd::save_manifest(postgap, out / "postgap.json"));
+    const auto late = psd::build_disc(out / "postgap.json", dir / "kept");
+    CHECK_FALSE(late.ok());
+    CHECK(late.message().find("cue MSF is out of range '00:60:00'") != std::string::npos);
+
+    auto extra = psd::test::must(psd::load_manifest(out / "disc.json"));
+    extra.tracks.front().extra_indexes.push_back(psd::ManifestIndex{1, "00:00:05"});
+    psd::test::must(psd::save_manifest(extra, out / "extra-index.json"));
+    const auto extra_index = psd::build_disc(out / "extra-index.json", dir / "kept");
+    CHECK_FALSE(extra_index.ok());
+    CHECK(extra_index.message().find("invalid cue index number 1") != std::string::npos);
+
+    auto width = psd::test::must(psd::load_manifest(out / "disc.json"));
+    width.tracks.front().type = "MODE1/2048";
+    psd::test::must(psd::save_manifest(width, out / "width.json"));
+    const auto mixed = psd::build_disc(out / "width.json", dir / "kept");
+    CHECK_FALSE(mixed.ok());
+    CHECK(mixed.message().find("mixed sector sizes inside one cue FILE are not supported") != std::string::npos);
+
+    auto owners = psd::test::must(psd::load_manifest(out / "disc.json"));
+    auto second = owners.tracks.front();
+    second.number = 9;
+    second.file_group = 9;
+    second.is_data = true;
+    owners.tracks.push_back(second);
+    psd::test::must(psd::save_manifest(owners, out / "owners.json"));
+    const auto many = psd::build_disc(out / "owners.json", dir / "kept");
+    CHECK_FALSE(many.ok());
+    CHECK(many.message().find("more than one data track") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+}
+
