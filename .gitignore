@@ -1,0 +1,7 @@
+build/
+tmp/
+*.bin
+*.cue
+*.iso
+*.img
+*.chd

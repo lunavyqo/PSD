@@ -1,0 +1,296 @@
+#include "psd/builder.hpp"
+#include "psd/extractor.hpp"
+#include "psd/util.hpp"
+#include "psd/verifier.hpp"
+
+#include <CLI/CLI.hpp>
+#include <fmt/core.h>
+
+#include <exception>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <shellapi.h>
+#include <windows.h>
+#endif
+
+namespace {
+
+std::string json_escape(std::string_view text) {
+    std::string out;
+    auto append_byte = [&out](unsigned char value) {
+        constexpr char digits[] = "0123456789abcdef";
+        out += "\\u00";
+        out.push_back(digits[value >> 4U]);
+        out.push_back(digits[value & 0x0FU]);
+    };
+    for (std::size_t index = 0; index < text.size();) {
+        const auto value = static_cast<unsigned char>(text[index]);
+        if (value == '\\' || value == '"') {
+            out.push_back('\\');
+            out.push_back(static_cast<char>(value));
+            ++index;
+            continue;
+        }
+        if (value == '\b') {
+            out += "\\b";
+            ++index;
+            continue;
+        }
+        if (value == '\f') {
+            out += "\\f";
+            ++index;
+            continue;
+        }
+        if (value == '\n') {
+            out += "\\n";
+            ++index;
+            continue;
+        }
+        if (value == '\r') {
+            out += "\\r";
+            ++index;
+            continue;
+        }
+        if (value == '\t') {
+            out += "\\t";
+            ++index;
+            continue;
+        }
+        if (value < 0x20 || value == 0x7F) {
+            append_byte(value);
+            ++index;
+            continue;
+        }
+        const auto continuation = [&text](std::size_t at) {
+            return at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0U) == 0x80U;
+        };
+        std::size_t width = 1;
+        bool utf8 = value < 0x80U;
+        if (value >= 0xC2U && value <= 0xDFU) {
+            width = 2;
+            utf8 = continuation(index + 1U);
+        } else if (value >= 0xE0U && value <= 0xEFU) {
+            width = 3;
+            const auto second = index + 1U < text.size() ? static_cast<unsigned char>(text[index + 1U]) : static_cast<unsigned char>(0);
+            utf8 = continuation(index + 1U) && continuation(index + 2U);
+            if (utf8 && ((value == 0xE0U && second < 0xA0U) || (value == 0xEDU && second >= 0xA0U))) {
+                utf8 = false;
+            }
+        } else if (value >= 0xF0U && value <= 0xF4U) {
+            width = 4;
+            const auto second = index + 1U < text.size() ? static_cast<unsigned char>(text[index + 1U]) : static_cast<unsigned char>(0);
+            utf8 = continuation(index + 1U) && continuation(index + 2U) && continuation(index + 3U);
+            if (utf8 && ((value == 0xF0U && second < 0x90U) || (value == 0xF4U && second >= 0x90U))) {
+                utf8 = false;
+            }
+        }
+        if (utf8) {
+            out.append(text.substr(index, width));
+            index += width;
+            continue;
+        }
+        append_byte(value);
+        ++index;
+    }
+    return out;
+}
+
+void print_summary(const psd::DiscSummary& summary) {
+    fmt::print("Volume ID: {}\n", summary.volume_id);
+    fmt::print("Format: {}\n", summary.source_format);
+    fmt::print("Data sectors: {}\n", summary.data_sectors);
+    fmt::print("Tracks: {}\n", summary.track_count);
+    fmt::print("Boot: {}\n", summary.boot_path.empty() ? "(none)" : summary.boot_path);
+    if (summary.has_tcb) {
+        fmt::print("TCB: {:X}\n", summary.tcb);
+    }
+    if (summary.has_event) {
+        fmt::print("EVENT: {:X}\n", summary.event);
+    }
+    if (summary.has_stack) {
+        fmt::print("STACK: {:08X}\n", summary.stack);
+    }
+    if (summary.has_exe) {
+        fmt::print("EXE load: {:08X} pc: {:08X} gp: {:08X} text: {:X}\n", summary.exe.load_addr, summary.exe.initial_pc,
+                   summary.exe.initial_gp, summary.exe.text_size);
+        fmt::print("Region: {}\n", summary.exe.region_marker);
+    }
+    fmt::print("Files: {} form1, {} raw\n", summary.form1_files, summary.raw_files);
+    fmt::print("ECC failures: {}\n", summary.ecc_failures);
+}
+
+void print_summary_json(const psd::DiscSummary& summary) {
+    fmt::print(
+        "{{\"volume_id\":\"{}\",\"source_format\":\"{}\",\"data_sectors\":{},\"tracks\":{},"
+        "\"boot_path\":\"{}\",\"tcb\":{},\"event\":{},\"stack\":{},\"has_exe\":{},"
+        "\"load_addr\":{},\"initial_pc\":{},\"initial_gp\":{},\"text_size\":{},"
+        "\"region\":\"{}\",\"form1_files\":{},\"raw_files\":{},\"ecc_failures\":{}}}\n",
+        json_escape(summary.volume_id), json_escape(summary.source_format), summary.data_sectors, summary.track_count,
+        json_escape(summary.boot_path), summary.has_tcb ? summary.tcb : 0, summary.has_event ? summary.event : 0,
+        summary.has_stack ? summary.stack : 0, summary.has_exe, summary.exe.load_addr, summary.exe.initial_pc,
+        summary.exe.initial_gp, summary.exe.text_size, json_escape(summary.exe.region_marker), summary.form1_files,
+        summary.raw_files, summary.ecc_failures);
+}
+
+}  // namespace
+
+#ifdef _WIN32
+std::vector<std::string> utf8_command_line() {
+    int count = 0;
+    wchar_t** wide = CommandLineToArgvW(GetCommandLineW(), &count);
+    std::vector<std::string> args;
+    if (wide == nullptr) {
+        return args;
+    }
+    for (int index = 0; index < count; ++index) {
+        const auto needed = WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, nullptr, 0, nullptr, nullptr);
+        if (needed <= 1) {
+            args.emplace_back();
+            continue;
+        }
+        std::string text(static_cast<std::size_t>(needed), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, text.data(), needed, nullptr, nullptr);
+        text.resize(static_cast<std::size_t>(needed - 1));
+        args.push_back(std::move(text));
+    }
+    LocalFree(wide);
+    return args;
+}
+#endif
+
+int main(int argc, char** argv) {
+    CLI::App app{"psd: PlayStation 1 disc extraction and rebuild"};
+    app.require_subcommand(1);
+    app.set_version_flag("--version", "0.1.0");
+    app.footer(
+        "Examples:\n"
+        "  psd rom extract game.cue -o extracted --verify-ecc --emit-splat\n"
+        "  psd disc inspect game.cue --verify-ecc\n"
+        "  psd disc build extracted/disc.json -o rebuilt\n"
+        "  psd disc verify game.cue rebuilt.cue");
+
+    auto* disc = app.add_subcommand("disc", "Read, extract, rebuild, or verify a disc image");
+    disc->alias("rom");
+    disc->require_subcommand(1);
+
+    std::string input;
+    std::string output;
+    std::string manifest;
+    std::string original;
+    std::string rebuilt;
+    bool verify_ecc = false;
+    bool strict = false;
+    bool emit_splat = false;
+    bool quiet = false;
+    bool json = false;
+    int max_diffs = 10;
+
+    auto* extract = disc->add_subcommand("extract", "Extract files and a rebuild manifest");
+    extract->add_option("input", input, "Input .cue, .bin, .img, or .iso")->required();
+    extract->add_option("-o,--output", output, "Output directory")->required();
+    extract->add_flag("--verify-ecc", verify_ecc, "Check EDC/ECC while extracting");
+    extract->add_flag("--strict", strict, "Fail before writing if ECC verification fails");
+    extract->add_flag("--emit-splat", emit_splat, "Write a starter splat.yaml");
+    extract->add_flag("--quiet", quiet, "Suppress the summary");
+
+    auto* inspect = disc->add_subcommand("inspect", "Print disc and executable metadata");
+    inspect->add_option("input", input, "Input disc image")->required();
+    inspect->add_flag("--verify-ecc", verify_ecc, "Check EDC/ECC on the data track");
+    inspect->add_flag("--json", json, "Print the summary as one JSON object");
+
+    auto* build = disc->add_subcommand("build", "Rebuild a disc from an extraction directory");
+    build->add_option("manifest", manifest, "Path to disc.json")->required();
+    build->add_option("-o,--output", output, "Output path prefix")->required();
+
+    auto* verify = disc->add_subcommand("verify", "Compare two disc images sector by sector");
+    verify->add_option("original", original, "Original disc image")->required();
+    verify->add_option("rebuilt", rebuilt, "Rebuilt disc image")->required();
+    verify->add_option("--max-diffs", max_diffs, "Maximum differing sectors to describe")->default_val(10);
+
+    try {
+#ifdef _WIN32
+        (void)argc;
+        (void)argv;
+        auto args = utf8_command_line();
+        std::vector<char*> pointers;
+        pointers.reserve(args.size());
+        for (auto& arg : args) {
+            pointers.push_back(arg.data());
+        }
+        app.parse(static_cast<int>(pointers.size()), pointers.data());
+#else
+        app.parse(argc, argv);
+#endif
+    } catch (const CLI::ParseError& error) {
+        const auto code = app.exit(error);
+        return code == 0 ? 0 : 2;
+    }
+
+    try {
+        if (extract->parsed()) {
+            psd::ExtractOptions options;
+            options.verify_ecc = verify_ecc;
+            options.strict = strict;
+            options.emit_splat = emit_splat;
+            const auto summary = psd::extract_disc(psd::path_from_utf8(input), psd::path_from_utf8(output), options);
+            if (!summary) {
+                fmt::print(stderr, "{}\n", summary.message());
+                return 1;
+            }
+            if (!quiet) {
+                print_summary(summary.value());
+            }
+            return 0;
+        }
+        if (inspect->parsed()) {
+            const auto summary = psd::inspect_disc(psd::path_from_utf8(input), verify_ecc);
+            if (!summary) {
+                fmt::print(stderr, "{}\n", summary.message());
+                return 1;
+            }
+            if (json) {
+                print_summary_json(summary.value());
+            } else {
+                print_summary(summary.value());
+            }
+            return 0;
+        }
+        if (build->parsed()) {
+            const auto built = psd::build_disc(psd::path_from_utf8(manifest), psd::path_from_utf8(output));
+            if (!built) {
+                fmt::print(stderr, "{}\n", built.message());
+                return 1;
+            }
+            fmt::print("Wrote {}\n", psd::path_to_utf8(built.value()));
+            return 0;
+        }
+        if (verify->parsed()) {
+            const auto report = psd::verify_discs(psd::path_from_utf8(original), psd::path_from_utf8(rebuilt), max_diffs);
+            if (!report) {
+                fmt::print(stderr, "{}\n", report.message());
+                return 1;
+            }
+            const auto& value = report.value();
+            fmt::print("Match: {}\n", value.match ? "yes" : "no");
+            fmt::print("Original SHA-256: {}\n", value.sha256_original);
+            fmt::print("Rebuilt SHA-256:  {}\n", value.sha256_rebuilt);
+            fmt::print("Differing sectors: {}\n", value.differing_sectors);
+            fmt::print("Differing bytes: {}\n", value.differing_bytes);
+            for (const auto& diff : value.diffs) {
+                fmt::print("track {} LBA {} {} offset {} expected {:02X} actual {:02X}\n", diff.track, diff.lba, diff.region,
+                           diff.byte_offset, diff.expected, diff.actual);
+            }
+            return value.match ? 0 : 1;
+        }
+    } catch (const std::exception& exception) {
+        fmt::print(stderr, "{}\n", exception.what());
+        return 1;
+    }
+    return 2;
+}
