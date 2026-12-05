@@ -73,7 +73,12 @@ std::string yaml_name(std::string_view path) {
 }  // namespace
 
 Result<SystemCnf> parse_system_cnf(std::string_view text) {
-    const auto terminator = text.find('\0');
+    const auto nul = text.find('\0');
+    const auto end_of_file = text.find('\x1A');
+    auto terminator = nul;
+    if (end_of_file != std::string_view::npos && (terminator == std::string_view::npos || end_of_file < terminator)) {
+        terminator = end_of_file;
+    }
     if (terminator != std::string_view::npos) {
         text = text.substr(0, terminator);
     }
