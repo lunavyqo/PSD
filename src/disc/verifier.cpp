@@ -209,9 +209,10 @@ Result<VerifyReport> verify_discs(const std::filesystem::path& original,
 
     auto prefix_length = [](const DiscImage& image, const DiscTrack& track) -> std::uint64_t {
         for (const auto& other : image.tracks()) {
-            if (other.cue.file_index == track.cue.file_index && other.cue.byte_offset < track.cue.byte_offset) {
-                return 0;
+            if (other.cue.file_index != track.cue.file_index) {
+                continue;
             }
+            return &other == &track ? track.cue.byte_offset : 0;
         }
         return track.cue.byte_offset;
     };

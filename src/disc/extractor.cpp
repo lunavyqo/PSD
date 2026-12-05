@@ -368,9 +368,10 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
     for (std::size_t index = 0; index < disc.tracks().size(); ++index) {
         const auto& cue = disc.tracks()[index].cue;
         bool first = true;
-        for (const auto& other : disc.tracks()) {
-            if (other.cue.file_index == cue.file_index && other.cue.byte_offset < cue.byte_offset) {
+        for (std::size_t earlier = 0; earlier < index; ++earlier) {
+            if (disc.tracks()[earlier].cue.file_index == cue.file_index) {
                 first = false;
+                break;
             }
         }
         if (!first || cue.byte_offset == 0) {

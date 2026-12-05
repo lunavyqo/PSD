@@ -2508,3 +2508,63 @@ TEST_CASE("an extracted executable keeps its file length") {
     CHECK(loaded.boot.exe.file_size == manifest.boot.exe.file_size);
     CHECK(loaded.boot.exe.trailing_bytes == manifest.boot.exe.trailing_bytes);
 }
+
+TEST_CASE("tracks that share a file offset keep one prefix") {
+    const auto dir = psd::test::make_temp_dir("shared_offset");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto raw = psd::test::must(psd::read_binary_file(disc.bin_path));
+    const auto data_bytes = static_cast<std::size_t>(disc.data_sectors) * psd::kRawSectorSize;
+    REQUIRE(raw.size() > data_bytes);
+    const auto layout = dir / "layout";
+    std::filesystem::create_directories(layout);
+    psd::test::must(psd::write_binary_file(layout / "data.bin", std::vector<std::uint8_t>(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(data_bytes))));
+    psd::test::must(psd::write_binary_file(layout / "music.bin", std::vector<std::uint8_t>(raw.begin() + static_cast<std::ptrdiff_t>(data_bytes), raw.end())));
+    const std::string cue_text = "FILE \"data.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+                                 "FILE \"music.bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:01\n"
+                                 "  TRACK 03 AUDIO\n    INDEX 01 00:00:01\n";
+    const auto cue = layout / "disc.cue";
+    psd::test::must(psd::write_binary_file(cue, std::vector<std::uint8_t>(cue_text.begin(), cue_text.end())));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(cue, out, {}));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    REQUIRE(manifest.tracks.size() == 3);
+    CHECK(manifest.tracks[1].sector_count == 0);
+    CHECK(manifest.tracks[1].file_lead_bytes == psd::kRawSectorSize);
+    CHECK(manifest.tracks[2].file_lead_bytes == 0);
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "rebuilt"));
+    const auto report = psd::test::must(psd::verify_discs(cue, rebuilt, 4));
+    CHECK(report.match);
+
+    manifest.tracks[2].file_lead_bytes = manifest.tracks[1].file_lead_bytes;
+    manifest.tracks[2].file_lead_file = manifest.tracks[1].file_lead_file;
+    psd::test::must(psd::save_manifest(manifest, out / "duplicate-lead.json"));
+    const auto duplicated = psd::test::must(psd::build_disc(out / "duplicate-lead.json", dir / "duplicate"));
+    const auto duplicate_report = psd::test::must(psd::verify_discs(cue, duplicated, 4));
+    CHECK(duplicate_report.match);
+
+    const auto before_bin = psd::test::must(psd::sha256_file(dir / "rebuilt.bin"));
+    const auto before_cue = psd::test::must(psd::sha256_file(dir / "rebuilt.cue"));
+    manifest.tracks[2].file_lead_file = "tracks/other-lead.bin";
+    psd::test::must(psd::write_binary_file(out / "tracks" / "other-lead.bin", std::vector<std::uint8_t>(psd::kRawSectorSize, static_cast<std::uint8_t>('L'))));
+    psd::test::must(psd::save_manifest(manifest, out / "conflict-lead.json"));
+    const auto conflict = psd::build_disc(out / "conflict-lead.json", dir / "rebuilt");
+    CHECK_FALSE(conflict.ok());
+    CHECK(conflict.message().find("overlaps") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "rebuilt.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "rebuilt.cue")) == before_cue);
+
+    auto flipped = psd::test::must(psd::read_binary_file(layout / "music.bin"));
+    REQUIRE(flipped.size() > 7);
+    flipped[7] = static_cast<std::uint8_t>(flipped[7] ^ 0xFFU);
+    psd::test::must(psd::write_binary_file(layout / "flipped.bin", flipped));
+    std::string flipped_text = cue_text;
+    const auto music_name = flipped_text.find("music.bin");
+    REQUIRE(music_name != std::string::npos);
+    flipped_text.replace(music_name, std::string("music.bin").size(), "flipped.bin");
+    const auto flipped_cue = layout / "flipped.cue";
+    psd::test::must(psd::write_binary_file(flipped_cue, std::vector<std::uint8_t>(flipped_text.begin(), flipped_text.end())));
+    const auto one_byte = psd::test::must(psd::verify_discs(cue, flipped_cue, 4));
+    CHECK(one_byte.differing_bytes == 1);
+    CHECK(one_byte.differing_sectors == 1);
+    CHECK(one_byte.sha256_original != one_byte.sha256_rebuilt);
+}
