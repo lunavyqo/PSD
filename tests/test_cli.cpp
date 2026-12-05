@@ -276,3 +276,28 @@ TEST_CASE("a unicode output path and cue file name round-trip") {
     CHECK(named_cue.output.find("PSDDISC") != std::string::npos);
 }
 #endif
+
+TEST_CASE("json inspection escapes controls and invalid bytes") {
+    const auto dir = psd::test::make_temp_dir("json_escape");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto inspect_marker = [&](const std::string& name, const std::string& marker) {
+        auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+        const auto at = static_cast<std::size_t>(disc.exe_lba) * 2048U + 0x4CU;
+        REQUIRE(at + marker.size() < iso.size());
+        std::fill(iso.begin() + static_cast<std::ptrdiff_t>(at), iso.begin() + static_cast<std::ptrdiff_t>(at + 32U), 0);
+        std::copy(marker.begin(), marker.end(), iso.begin() + static_cast<std::ptrdiff_t>(at));
+        const auto image = dir / (name + ".iso");
+        psd::test::must(psd::write_binary_file(image, iso));
+        return run_psd({L"disc", L"inspect", image.wstring(), L"--json"});
+    };
+    const auto controls = inspect_marker("controls", "\r\nBUILD\tLAB");
+    CHECK(controls.code == 0);
+    CHECK(controls.output.find("\\r\\nBUILD\\tLAB") != std::string::npos);
+    const auto tokyo = inspect_marker("tokyo", "\xE6\x9D\xB1\xE4\xBA\xAC");
+    CHECK(tokyo.code == 0);
+    CHECK(tokyo.output.find("\xE6\x9D\xB1\xE4\xBA\xAC") != std::string::npos);
+    const auto invalid = inspect_marker("cp932", std::string("\x93\x8c\x8b\x9e", 4));
+    CHECK(invalid.code == 0);
+    CHECK(invalid.output.find("\\u0093\\u008c\\u008b\\u009e") != std::string::npos);
+    CHECK(invalid.output.find('\x93') == std::string::npos);
+}

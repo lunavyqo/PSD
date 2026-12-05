@@ -23,16 +23,65 @@ namespace {
 
 std::string json_escape(std::string_view text) {
     std::string out;
-    for (const char character : text) {
-        const auto value = static_cast<unsigned char>(character);
+    auto append_byte = [&out](unsigned char value) {
+        constexpr char digits[] = "0123456789abcdef";
+        out += "\\u00";
+        out.push_back(digits[value >> 4U]);
+        out.push_back(digits[value & 0x0FU]);
+    };
+    for (std::size_t index = 0; index < text.size();) {
+        const auto value = static_cast<unsigned char>(text[index]);
         if (value == '\\' || value == '"') {
             out.push_back('\\');
             out.push_back(static_cast<char>(value));
-        } else if (value == '\n') {
-            out += "\\n";
-        } else if (value >= 0x20 && value != 0x7F) {
-            out.push_back(static_cast<char>(value));
+            ++index;
+            continue;
         }
+        if (value == '\b') {
+            out += "\\b";
+            ++index;
+            continue;
+        }
+        if (value == '\f') {
+            out += "\\f";
+            ++index;
+            continue;
+        }
+        if (value == '\n') {
+            out += "\\n";
+            ++index;
+            continue;
+        }
+        if (value == '\r') {
+            out += "\\r";
+            ++index;
+            continue;
+        }
+        if (value == '\t') {
+            out += "\\t";
+            ++index;
+            continue;
+        }
+        if (value < 0x20 || value == 0x7F) {
+            append_byte(value);
+            ++index;
+            continue;
+        }
+        const bool lead = (value >= 0xC2 && value <= 0xDF) || (value >= 0xE0 && value <= 0xEF) || (value >= 0xF0 && value <= 0xF4);
+        const std::size_t width = value <= 0xDF ? 2U : value <= 0xEF ? 3U : 4U;
+        bool utf8 = lead && index + width <= text.size();
+        for (std::size_t extra = 1; utf8 && extra < width; ++extra) {
+            if ((static_cast<unsigned char>(text[index + extra]) & 0xC0U) != 0x80U) {
+                utf8 = false;
+            }
+        }
+        if (value < 0x80 || utf8) {
+            out.append(text.substr(index, value < 0x80 ? 1U : width));
+            index += value < 0x80 ? 1U : width;
+            continue;
+        }
+        append_byte(value);
+        ++index;
     }
     return out;
 }
