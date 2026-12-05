@@ -50,6 +50,13 @@ TEST_CASE("system.cnf accepts region and subdirectory boot paths") {
     REQUIRE(nested.value().extra.size() == 1);
     CHECK(nested.value().extra[0].first == "EXTRA");
     CHECK_FALSE(psd::parse_system_cnf("TCB = 1\n").ok());
+
+    const auto eof = psd::parse_system_cnf("BOOT = cdrom:\\SLUS_003.39;1\r\nTCB = 4\r\nEVENT = 16\r\nSTACK = 801fff00\r\n\x1a");
+    REQUIRE(eof.ok());
+    CHECK(eof.value().boot_path == "SLUS_003.39");
+    CHECK(eof.value().tcb == 4);
+    CHECK(eof.value().event == 0x16);
+    CHECK(eof.value().stack == 0x801FFF00U);
 }
 
 TEST_CASE("ps-x exe header and splat starter") {
