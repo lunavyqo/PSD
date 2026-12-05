@@ -4,8 +4,10 @@
 
 #include <doctest/doctest.h>
 
+#include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -300,4 +302,23 @@ TEST_CASE("json inspection escapes controls and invalid bytes") {
     CHECK(invalid.code == 0);
     CHECK(invalid.output.find("\\u0093\\u008c\\u008b\\u009e") != std::string::npos);
     CHECK(invalid.output.find('\x93') == std::string::npos);
+    const auto smallest_three = inspect_marker("u0800", "\xE0\xA0\x80");
+    CHECK(smallest_three.code == 0);
+    CHECK(smallest_three.output.find("\xE0\xA0\x80") != std::string::npos);
+    const std::pair<const char*, std::string> illegal[] = {
+        {"overlong3", std::string("\xE0\x80\x80", 3)},
+        {"surrogate", std::string("\xED\xA0\x80", 3)},
+        {"overlong4", std::string("\xF0\x80\x80\x80", 4)},
+        {"above", std::string("\xF4\x90\x80\x80", 4)},
+    };
+    for (const auto& [label, marker] : illegal) {
+        const auto inspected = inspect_marker(label, marker);
+        CHECK(inspected.code == 0);
+        CHECK(inspected.output.find(marker) == std::string::npos);
+        for (const char character : marker) {
+            char escaped[8] = {};
+            std::snprintf(escaped, sizeof(escaped), "\\u00%02x", static_cast<unsigned char>(character));
+            CHECK(inspected.output.find(escaped) != std::string::npos);
+        }
+    }
 }

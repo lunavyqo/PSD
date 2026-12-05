@@ -245,7 +245,7 @@ Result<void> validate_file_layout(const DiscManifest& manifest, bool standalone_
             }
             extra_seen.push_back(extra.number);
             PSD_TRY_ASSIGN(extra_at, cue_msf_to_sectors(extra.msf));
-            if (static_cast<std::uint64_t>(extra_at) < index || static_cast<std::uint64_t>(extra_at) > end) {
+            if (static_cast<std::uint64_t>(extra_at) < index || static_cast<std::uint64_t>(extra_at) >= end) {
                 return Error{"cue indexes for track " + std::to_string(track.number) + " are inconsistent"};
             }
         }
@@ -289,6 +289,34 @@ Result<void> validate_file_layout(const DiscManifest& manifest, bool standalone_
                              std::to_string(previous.track->number)};
             }
         }
+    }
+    return {};
+}
+
+bool mode_track(std::string_view type) {
+    constexpr char kMode[] = {'M', 'O', 'D', 'E'};
+    if (type.size() < sizeof(kMode)) {
+        return false;
+    }
+    for (std::size_t index = 0; index < sizeof(kMode); ++index) {
+        const auto character = type[index];
+        const auto upper = character >= 'a' && character <= 'z' ? static_cast<char>(character - 'a' + 'A') : character;
+        if (upper != kMode[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Result<void> validate_gap_kinds(const DiscManifest& manifest) {
+    for (const auto& gap : manifest.gaps) {
+        const bool cooked_kind = gap.kind == "raw_blob" || gap.kind == "zero_2048";
+        const bool raw_kind = gap.kind == "raw_blob" || gap.kind == "zero_form2_no_edc" || gap.kind == "zero_form2_edc" ||
+                              gap.kind == "zero_form1" || gap.kind == "zero_mode1";
+        if (manifest.raw_2352 ? raw_kind : cooked_kind) {
+            continue;
+        }
+        return Error{"gap kind " + gap.kind + " is not valid for this image"};
     }
     return {};
 }
@@ -477,6 +505,16 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
     if (data_tracks != 1) {
         return Error{"manifest contains more than one data track"};
     }
+    const ManifestTrack* first_mode = nullptr;
+    for (const auto& track : manifest.tracks) {
+        if (mode_track(track.type)) {
+            first_mode = &track;
+            break;
+        }
+    }
+    if (first_mode == nullptr || !first_mode->is_data) {
+        return Error{"manifest data track is not the first MODE track"};
+    }
     if (manifest.raw_2352 && data_track->sector_size != kRawSectorSize) {
         return Error{"raw manifest data track is not 2352 bytes per sector"};
     }
@@ -594,11 +632,12 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             playback_metadata = true;
         }
     }
-    const bool layout_needs_cue = extra_audio || playback_metadata || data_track->pregap_sectors > 0 ||
+    const bool layout_needs_cue = extra_audio || playback_metadata || data_track->number != 1U || data_track->pregap_sectors > 0 ||
                                   !data_track->index00.empty() || data_track->file_lead_bytes > 0 ||
                                   !data_track->pregap_command.empty() || !data_track->postgap_command.empty();
     const bool standalone_iso = manifest.source_format == "iso_2048" && !layout_needs_cue;
     PSD_TRY(validate_file_layout(manifest, standalone_iso));
+    PSD_TRY(validate_gap_kinds(manifest));
     std::filesystem::path prefix = output;
     std::filesystem::path cue_path;
     const auto image_extension = [](const std::filesystem::path& path, std::string_view extension) {

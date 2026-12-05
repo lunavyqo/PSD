@@ -67,17 +67,32 @@ std::string json_escape(std::string_view text) {
             ++index;
             continue;
         }
-        const bool lead = (value >= 0xC2 && value <= 0xDF) || (value >= 0xE0 && value <= 0xEF) || (value >= 0xF0 && value <= 0xF4);
-        const std::size_t width = value <= 0xDF ? 2U : value <= 0xEF ? 3U : 4U;
-        bool utf8 = lead && index + width <= text.size();
-        for (std::size_t extra = 1; utf8 && extra < width; ++extra) {
-            if ((static_cast<unsigned char>(text[index + extra]) & 0xC0U) != 0x80U) {
+        const auto continuation = [&text](std::size_t at) {
+            return at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0U) == 0x80U;
+        };
+        std::size_t width = 1;
+        bool utf8 = value < 0x80U;
+        if (value >= 0xC2U && value <= 0xDFU) {
+            width = 2;
+            utf8 = continuation(index + 1U);
+        } else if (value >= 0xE0U && value <= 0xEFU) {
+            width = 3;
+            const auto second = index + 1U < text.size() ? static_cast<unsigned char>(text[index + 1U]) : static_cast<unsigned char>(0);
+            utf8 = continuation(index + 1U) && continuation(index + 2U);
+            if (utf8 && ((value == 0xE0U && second < 0xA0U) || (value == 0xEDU && second >= 0xA0U))) {
+                utf8 = false;
+            }
+        } else if (value >= 0xF0U && value <= 0xF4U) {
+            width = 4;
+            const auto second = index + 1U < text.size() ? static_cast<unsigned char>(text[index + 1U]) : static_cast<unsigned char>(0);
+            utf8 = continuation(index + 1U) && continuation(index + 2U) && continuation(index + 3U);
+            if (utf8 && ((value == 0xF0U && second < 0x90U) || (value == 0xF4U && second >= 0x90U))) {
                 utf8 = false;
             }
         }
-        if (value < 0x80 || utf8) {
-            out.append(text.substr(index, value < 0x80 ? 1U : width));
-            index += value < 0x80 ? 1U : width;
+        if (utf8) {
+            out.append(text.substr(index, width));
+            index += width;
             continue;
         }
         append_byte(value);

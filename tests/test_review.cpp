@@ -2568,3 +2568,190 @@ TEST_CASE("tracks that share a file offset keep one prefix") {
     CHECK(one_byte.differing_sectors == 1);
     CHECK(one_byte.sha256_original != one_byte.sha256_rebuilt);
 }
+
+TEST_CASE("a utf-8 directory name is the file that is extracted") {
+    const auto dir = psd::test::make_temp_dir("utf8_host");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const std::string names[] = {
+        "PUBLIC.TXT;1",
+        std::string("CAF\xC3\x89X.TXT;1", 12),
+        std::string("\xE5\x8F\xB0\xE6\x9C\xAC.TXT;1", 12),
+    };
+    for (const auto& name : names) {
+        auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+        auto records = directory_records(iso, root_lba(iso));
+        bool replaced = false;
+        for (auto& record : records) {
+            if (record_named(record, "README.TXT;1")) {
+                record = renamed_record(record, name);
+                replaced = true;
+            }
+        }
+        REQUIRE(replaced);
+        write_records(iso, root_lba(iso), records);
+        const auto image = dir / "named.iso";
+        psd::test::must(psd::write_binary_file(image, iso));
+        const auto out = dir / "out";
+        std::filesystem::remove_all(out);
+        psd::test::must(psd::extract_disc(image, out, {}));
+        const auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+        const std::string* host = nullptr;
+        for (const auto& file : manifest.files) {
+            if (file.alias_of.empty() && file.raw_identifier == name) {
+                host = &file.host_path;
+            }
+        }
+        REQUIRE(host != nullptr);
+        std::error_code error;
+        CHECK(std::filesystem::is_regular_file(out / psd::path_from_utf8(*host), error));
+        const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "round"));
+        CHECK(psd::test::must(psd::read_binary_file(rebuilt)) == iso);
+        std::filesystem::remove_all(dir / "round.iso");
+    }
+}
+
+TEST_CASE("the data track must be the first mode track") {
+    const auto dir = psd::test::make_temp_dir("mode_owner");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto before_bin = psd::test::must(psd::sha256_file(dir / "kept.bin"));
+    const auto before_cue = psd::test::must(psd::sha256_file(dir / "kept.cue"));
+    auto audio_owner = psd::test::must(psd::load_manifest(out / "disc.json"));
+    bool changed = false;
+    for (auto& track : audio_owner.tracks) {
+        if (track.is_data) {
+            track.type = "AUDIO";
+            changed = true;
+        }
+    }
+    REQUIRE(changed);
+    psd::test::must(psd::save_manifest(audio_owner, out / "audio-owner.json"));
+    const auto rejected = psd::build_disc(out / "audio-owner.json", dir / "kept");
+    CHECK_FALSE(rejected.ok());
+    CHECK(rejected.message().find("first MODE track") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+
+    auto moved = psd::test::must(psd::load_manifest(out / "disc.json"));
+    REQUIRE(moved.tracks.size() >= 2U);
+    moved.tracks[0].type = "AUDIO";
+    moved.tracks[1].type = "MODE2/2352";
+    psd::test::must(psd::save_manifest(moved, out / "moved-mode.json"));
+    const auto moved_build = psd::build_disc(out / "moved-mode.json", dir / "kept");
+    CHECK_FALSE(moved_build.ok());
+    CHECK(moved_build.message().find("first MODE track") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+
+    auto secondary = psd::test::must(psd::load_manifest(out / "disc.json"));
+    secondary.tracks[1].type = "MODE2/2352";
+    psd::test::must(psd::save_manifest(secondary, out / "secondary.json"));
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "secondary.json", dir / "secondary"));
+    CHECK(psd::test::must(psd::inspect_disc(rebuilt, false)).track_count >= 2U);
+}
+
+TEST_CASE("a nondefault track number stays in the rebuilt cue") {
+    const auto dir = psd::test::make_temp_dir("track_number");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.iso_path, out, {}));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    REQUIRE(manifest.tracks.size() == 1U);
+    manifest.tracks[0].number = 7;
+    psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "seven"));
+    CHECK(rebuilt.extension() == ".cue");
+    const auto cue = psd::test::must(psd::read_binary_file(rebuilt));
+    const std::string text(cue.begin(), cue.end());
+    CHECK(text.find("TRACK 07 MODE1/2048") != std::string::npos);
+    const auto again = dir / "again";
+    psd::test::must(psd::extract_disc(rebuilt, again, {}));
+    const auto reloaded = psd::test::must(psd::load_manifest(again / "disc.json"));
+    REQUIRE(reloaded.tracks.size() == 1U);
+    CHECK(reloaded.tracks[0].number == 7U);
+    CHECK(psd::test::must(psd::read_binary_file(std::filesystem::path(rebuilt).replace_extension(".bin"))) ==
+          psd::test::must(psd::read_binary_file(disc.iso_path)));
+}
+
+TEST_CASE("an extra index must stay inside its track") {
+    const auto dir = psd::test::make_temp_dir("index_bound");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.cue_path, out, {}));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "kept"));
+    const auto before_bin = psd::test::must(psd::sha256_file(dir / "kept.bin"));
+    const auto before_cue = psd::test::must(psd::sha256_file(dir / "kept.cue"));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    std::uint32_t end = 0;
+    for (const auto& track : manifest.tracks) {
+        if (track.is_data) {
+            end = track.sector_count;
+        }
+    }
+    REQUIRE(end > 1U);
+    manifest.tracks[0].extra_indexes = {psd::ManifestIndex{2, msf(end)}};
+    psd::test::must(psd::save_manifest(manifest, out / "boundary.json"));
+    const auto boundary = psd::build_disc(out / "boundary.json", dir / "kept");
+    CHECK_FALSE(boundary.ok());
+    CHECK(boundary.message().find("inconsistent") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+    manifest.tracks[0].extra_indexes = {psd::ManifestIndex{2, msf(end + 1U)}};
+    psd::test::must(psd::save_manifest(manifest, out / "past.json"));
+    const auto past = psd::build_disc(out / "past.json", dir / "kept");
+    CHECK_FALSE(past.ok());
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept.cue")) == before_cue);
+    manifest.tracks[0].extra_indexes = {psd::ManifestIndex{2, msf(end - 1U)}};
+    psd::test::must(psd::save_manifest(manifest, out / "inside.json"));
+    const auto inside = psd::test::must(psd::build_disc(out / "inside.json", dir / "inside"));
+    const auto cue = psd::test::must(psd::read_binary_file(inside));
+    const std::string text(cue.begin(), cue.end());
+    CHECK(text.find("INDEX 02 " + msf(end - 1U)) != std::string::npos);
+}
+
+TEST_CASE("an invalid gap kind is rejected before the image is replaced") {
+    const auto dir = psd::test::make_temp_dir("gap_kind");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto cooked = dir / "cooked";
+    psd::test::must(psd::extract_disc(disc.iso_path, cooked, {}));
+    psd::test::must(psd::build_disc(cooked / "disc.json", dir / "kept-iso"));
+    const auto before_iso = psd::test::must(psd::sha256_file(dir / "kept-iso.iso"));
+    auto cooked_manifest = psd::test::must(psd::load_manifest(cooked / "disc.json"));
+    bool cooked_gap = false;
+    for (auto& gap : cooked_manifest.gaps) {
+        if (gap.kind == "raw_blob") {
+            gap.kind = "raw_blbo";
+            cooked_gap = true;
+        }
+    }
+    REQUIRE(cooked_gap);
+    psd::test::must(psd::save_manifest(cooked_manifest, cooked / "typo.json"));
+    const auto cooked_build = psd::build_disc(cooked / "typo.json", dir / "kept-iso");
+    CHECK_FALSE(cooked_build.ok());
+    CHECK(cooked_build.message().find("not valid for this image") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept-iso.iso")) == before_iso);
+
+    const auto raw = dir / "raw";
+    psd::test::must(psd::extract_disc(disc.cue_path, raw, {}));
+    psd::test::must(psd::build_disc(raw / "disc.json", dir / "kept-raw"));
+    const auto before_bin = psd::test::must(psd::sha256_file(dir / "kept-raw.bin"));
+    const auto before_cue = psd::test::must(psd::sha256_file(dir / "kept-raw.cue"));
+    auto raw_manifest = psd::test::must(psd::load_manifest(raw / "disc.json"));
+    bool raw_gap = false;
+    for (auto& gap : raw_manifest.gaps) {
+        if (gap.kind == "zero_form2_no_edc") {
+            gap.kind = "zero_2048";
+            raw_gap = true;
+        }
+    }
+    REQUIRE(raw_gap);
+    psd::test::must(psd::save_manifest(raw_manifest, raw / "cooked-kind.json"));
+    const auto raw_build = psd::build_disc(raw / "cooked-kind.json", dir / "kept-raw");
+    CHECK_FALSE(raw_build.ok());
+    CHECK(raw_build.message().find("not valid for this image") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept-raw.bin")) == before_bin);
+    CHECK(psd::test::must(psd::sha256_file(dir / "kept-raw.cue")) == before_cue);
+}

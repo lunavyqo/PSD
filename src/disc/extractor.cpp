@@ -39,6 +39,10 @@ Result<void> write_out(std::ofstream& out, std::span<const std::uint8_t> data) {
     return {};
 }
 
+std::filesystem::path with_relative(const std::filesystem::path& root, std::string_view relative) {
+    return root / path_from_utf8(relative);
+}
+
 Result<std::ofstream> open_out(const std::filesystem::path& path) {
     if (path.has_parent_path()) {
         std::error_code error;
@@ -177,12 +181,12 @@ Result<bool> rebuilt_region_matches(const DiscImage& disc,
 
 Result<void> write_raw_lbas(const DiscImage& disc,
                             const std::filesystem::path* output,
-                            const std::filesystem::path& relative,
+                            std::string_view relative,
                             const std::vector<std::uint32_t>& lbas) {
     if (output == nullptr) {
         return {};
     }
-    PSD_TRY_ASSIGN(stream, open_out(*output / relative));
+    PSD_TRY_ASSIGN(stream, open_out(with_relative(*output, relative)));
     for (const auto lba : lbas) {
         std::array<std::uint8_t, kRawSectorSize> sector{};
         PSD_TRY(disc.read_raw_sector(lba, sector));
@@ -382,7 +386,7 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
         lead.file_lead_bytes = cue.byte_offset;
         lead.file_lead_file = "tracks/lead_" + std::to_string(cue.file_index) + ".bin";
         if (output != nullptr) {
-            PSD_TRY_ASSIGN(stream, open_out(*output / lead.file_lead_file));
+            PSD_TRY_ASSIGN(stream, open_out(with_relative(*output, lead.file_lead_file)));
             std::uint64_t done = 0;
             std::vector<std::uint8_t> chunk(64U * 1024U);
             while (done < cue.byte_offset) {
@@ -770,7 +774,7 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
             if (!file.alias_of.empty()) {
                 continue;
             }
-            const auto destination = *output / file.host_path;
+            const auto destination = with_relative(*output, file.host_path);
             PSD_TRY_ASSIGN(stream, open_out(destination));
             Sha256Stream hasher;
             for (auto& extent : file.extents) {
@@ -863,29 +867,29 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                 PSD_TRY_ASSIGN(bytes, disc.read_user_bytes(0, system_count * 2048U));
                 system = std::move(bytes);
             }
-            PSD_TRY(write_binary_file(*output / manifest.system_area_file, system));
+            PSD_TRY(write_binary_file(with_relative(*output, manifest.system_area_file), system));
         }
         {
             std::vector<std::uint8_t> descriptors;
             for (const auto& descriptor : volume.volume_descriptors) {
                 descriptors.insert(descriptors.end(), descriptor.begin(), descriptor.end());
             }
-            PSD_TRY(write_binary_file(*output / manifest.volume_descriptors_file, descriptors));
-            PSD_TRY(write_binary_file(*output / manifest.l_path_table_file, volume.l_path_table));
-            PSD_TRY(write_binary_file(*output / manifest.m_path_table_file, volume.m_path_table));
+            PSD_TRY(write_binary_file(with_relative(*output, manifest.volume_descriptors_file), descriptors));
+            PSD_TRY(write_binary_file(with_relative(*output, manifest.l_path_table_file), volume.l_path_table));
+            PSD_TRY(write_binary_file(with_relative(*output, manifest.m_path_table_file), volume.m_path_table));
         }
         for (std::size_t index = 0; index < manifest.directories.size(); ++index) {
-            PSD_TRY(write_binary_file(*output / manifest.directories[index].raw_file, volume.directories[index].raw_bytes));
+            PSD_TRY(write_binary_file(with_relative(*output, manifest.directories[index].raw_file), volume.directories[index].raw_bytes));
         }
         for (const auto& track : manifest.tracks) {
             if (!track.host_file.empty()) {
-                PSD_TRY(disc.copy_track_bytes(track.number, *output / track.host_file));
+                PSD_TRY(disc.copy_track_bytes(track.number, with_relative(*output, track.host_file)));
             }
             if (!track.pregap_file.empty()) {
                 const auto bytes = static_cast<std::size_t>(track.pregap_sectors) * track.sector_size;
                 std::vector<std::uint8_t> pregap(bytes);
                 PSD_TRY(disc.read_track_bytes(track.number, 0, pregap));
-                PSD_TRY(write_binary_file(*output / track.pregap_file, pregap));
+                PSD_TRY(write_binary_file(with_relative(*output, track.pregap_file), pregap));
             }
         }
     }
@@ -1003,7 +1007,7 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
             if (kind == "raw_blob") {
                 gap.file = "unreferenced/lba_" + std::to_string(gap.start_lba) + "_" + std::to_string(gap.count) + ".bin";
                 if (output != nullptr) {
-                    PSD_TRY_ASSIGN(stream, open_out(*output / gap.file));
+                    PSD_TRY_ASSIGN(stream, open_out(with_relative(*output, gap.file)));
                     for (std::uint32_t index = 0; index < gap.count; ++index) {
                         if (disc.is_raw_2352()) {
                             std::array<std::uint8_t, kRawSectorSize> sector{};
@@ -1426,7 +1430,7 @@ Result<void> refuse_overwriting_inputs(const DiscImage& disc,
         relative.emplace_back("meta/boot.exe");
     }
     for (const auto& name : relative) {
-        const auto destination = output / name;
+        const auto destination = with_relative(output, name);
         std::error_code error;
         if (!std::filesystem::exists(destination, error) || error) {
             continue;
@@ -1547,7 +1551,7 @@ Result<DiscSummary> extract_disc(const std::filesystem::path& input,
                 std::string splat_target(host);
                 if (file->extraction_mode == "raw_2352") {
                     splat_target = "meta/boot.exe";
-                    PSD_TRY(write_binary_file(staging_tree.path / splat_target, bytes.value()));
+                    PSD_TRY(write_binary_file(with_relative(staging_tree.path, splat_target), bytes.value()));
                 }
                 const auto yaml = format_splat_starter_yaml(manifest.boot.exe, splat_target, manifest.boot.exe_sha256);
                 std::vector<std::uint8_t> yaml_bytes(yaml.begin(), yaml.end());
