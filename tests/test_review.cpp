@@ -2345,3 +2345,56 @@ TEST_CASE("a multi-extent chain cannot continue under another name") {
     CHECK_FALSE(extracted.ok());
     CHECK(psd::test::must(psd::read_binary_file(out / "keep.txt")) == marker);
 }
+
+TEST_CASE("manifest paths and output extensions keep their identity") {
+    const auto dir = psd::test::make_temp_dir("path_identity");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.iso_path, out, {}));
+    const std::string relative = std::string("files/") + "\xE8\xAA\xAC\xE6\x98\x8E.txt";
+    const auto renamed = out / psd::path_from_utf8(relative);
+    std::filesystem::rename(out / "files" / "README.TXT", renamed);
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    bool renamed_file = false;
+    for (auto& file : manifest.files) {
+        if (file.host_path == "files/README.TXT") {
+            file.host_path = relative;
+            renamed_file = true;
+        }
+        if (file.alias_of == "files/README.TXT") {
+            file.alias_of = relative;
+        }
+    }
+    REQUIRE(renamed_file);
+    psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "album.ISO"));
+    CHECK_FALSE(std::filesystem::exists(dir / "album.ISO.iso"));
+    const auto image = psd::test::must(psd::read_binary_file(dir / "album.iso"));
+    CHECK(image == psd::test::must(psd::read_binary_file(disc.iso_path)));
+
+    const auto cue_out = dir / "cue-out";
+    psd::test::must(psd::extract_disc(disc.cue_path, cue_out, {}));
+    const std::vector<std::uint8_t> marker{'o', 'l', 'd'};
+    psd::test::must(psd::write_binary_file(dir / "album.CUE", marker));
+    psd::test::must(psd::build_disc(cue_out / "disc.json", dir / "album.CUE"));
+    CHECK_FALSE(std::filesystem::exists(dir / "album.CUE.cue"));
+    const auto cue = psd::test::must(psd::read_binary_file(dir / "album.cue"));
+    CHECK(cue != marker);
+    const std::string cue_text(cue.begin(), cue.end());
+    CHECK(cue_text.find("TRACK") != std::string::npos);
+
+    const auto missing_host = std::string("files/") + "\xE8\xAA\xAC\xE6\x98\x8E-missing.txt";
+    for (auto& file : manifest.files) {
+        if (file.host_path == relative) {
+            file.host_path = missing_host;
+        }
+        if (file.alias_of == relative) {
+            file.alias_of = missing_host;
+        }
+    }
+    psd::test::must(psd::save_manifest(manifest, out / "missing.json"));
+    const auto before = psd::test::must(psd::sha256_file(dir / "album.iso"));
+    const auto missing = psd::build_disc(out / "missing.json", dir / "album.ISO");
+    CHECK_FALSE(missing.ok());
+    CHECK(psd::test::must(psd::sha256_file(dir / "album.iso")) == before);
+}

@@ -411,7 +411,7 @@ Result<void> write_user_bytes(OpenBin& bin,
 
 Result<std::filesystem::path> manifest_file(const std::filesystem::path& root, const std::string& relative) {
     PSD_TRY(check_manifest_relative_path(relative));
-    return root / std::filesystem::path(relative);
+    return root / path_from_utf8(relative);
 }
 
 Result<void> stream_file_at(std::fstream& stream,
@@ -594,11 +594,14 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
     PSD_TRY(validate_file_layout(manifest, standalone_iso));
     std::filesystem::path prefix = output;
     std::filesystem::path cue_path;
+    const auto image_extension = [](const std::filesystem::path& path, std::string_view extension) {
+        return iequals(path_to_utf8(path.extension()), extension);
+    };
     if (standalone_iso) {
-        if (prefix.extension() != ".iso") {
+        if (!image_extension(prefix, ".iso")) {
             prefix += ".iso";
         }
-    } else if (prefix.extension() == ".cue" || prefix.extension() == ".bin" || prefix.extension() == ".iso") {
+    } else if (image_extension(prefix, ".cue") || image_extension(prefix, ".bin") || image_extension(prefix, ".iso")) {
         prefix.replace_extension();
     }
     if (!standalone_iso) {
