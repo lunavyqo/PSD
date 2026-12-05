@@ -685,27 +685,30 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
             }
             file.extraction_mode = outside_audio ? "track_span" : (raw ? "raw_2352" : "data_2048");
             bool alias = false;
-            if (!file.extents.empty() && file.extents.front().sector_count > 0 &&
-                file.extents.front().lba < owner.size() && owner[file.extents.front().lba] >= kFileOwnerBase) {
-                const auto prior_index = owner[file.extents.front().lba] - kFileOwnerBase;
-                const auto& prior = manifest.files[prior_index];
-                alias = prior.extents.size() == file.extents.size();
-                if (alias) {
+            if (!file.extents.empty()) {
+                for (const auto& prior : manifest.files) {
+                    if (!prior.alias_of.empty() || prior.extents.size() != file.extents.size()) {
+                        continue;
+                    }
+                    bool same = true;
                     for (std::size_t index = 0; index < file.extents.size(); ++index) {
                         if (prior.extents[index].lba != file.extents[index].lba ||
                             prior.extents[index].sector_count != file.extents[index].sector_count ||
                             prior.extents[index].data_length != file.extents[index].data_length ||
                             prior.extents[index].file_unit_size != file.extents[index].file_unit_size ||
                             prior.extents[index].interleave_gap != file.extents[index].interleave_gap) {
-                            alias = false;
+                            same = false;
                         }
                     }
-                }
-                if (alias) {
+                    if (!same) {
+                        continue;
+                    }
+                    alias = true;
                     file.alias_of = prior.host_path;
                     file.sha256 = prior.sha256;
                     file.extraction_mode = prior.extraction_mode;
                     file.tail_hex = prior.tail_hex;
+                    break;
                 }
             }
             if (!alias && file.extraction_mode != "track_span") {
@@ -735,6 +738,11 @@ Result<DiscManifest> build_manifest(const DiscImage& disc, const IsoVolume& volu
                             overlapped = true;
                             if (disc.is_raw_2352()) {
                                 manifest.files[prior].extraction_mode = "raw_2352";
+                                for (auto& other : manifest.files) {
+                                    if (other.alias_of == manifest.files[prior].host_path) {
+                                        other.extraction_mode = "raw_2352";
+                                    }
+                                }
                             }
                             continue;
                         }

@@ -2272,3 +2272,49 @@ TEST_CASE("cooked files can share a sector outside their common bytes") {
     CHECK_FALSE(conflict.ok());
     CHECK(conflict.message().find("disagree") != std::string::npos);
 }
+
+TEST_CASE("an alias does not depend on which shared file is listed first") {
+    const auto dir = psd::test::make_temp_dir("alias_order");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    auto iso = psd::test::must(psd::read_binary_file(disc.iso_path));
+    auto records = directory_records(iso, root_lba(iso));
+    std::size_t readme = records.size();
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (record_named(records[index], "README.TXT;1")) {
+            readme = index;
+        }
+    }
+    REQUIRE(readme < records.size());
+    auto short_record = renamed_record(records[readme], "S.BIN;1");
+    store_both(short_record, 10, 4);
+    auto first_long = renamed_record(records[readme], "A.BIN;1");
+    auto second_long = renamed_record(records[readme], "B.BIN;1");
+    records[readme] = short_record;
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(readme) + 1, first_long);
+    records.insert(records.begin() + static_cast<std::ptrdiff_t>(readme) + 2, second_long);
+    write_records(iso, root_lba(iso), records);
+    const auto image = dir / "alias.iso";
+    psd::test::must(psd::write_binary_file(image, iso));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(image, out, {}));
+    const auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    const psd::ManifestFile* primary = nullptr;
+    const psd::ManifestFile* alias = nullptr;
+    for (const auto& file : manifest.files) {
+        if (file.iso_path == "A.BIN") {
+            primary = &file;
+        }
+        if (file.iso_path == "B.BIN") {
+            alias = &file;
+        }
+    }
+    REQUIRE(primary != nullptr);
+    REQUIRE(alias != nullptr);
+    CHECK(alias->alias_of == primary->host_path);
+    auto host = psd::test::must(psd::read_binary_file(out / primary->host_path));
+    REQUIRE(host.size() > 4U);
+    host[4] = static_cast<std::uint8_t>('Q');
+    psd::test::must(psd::write_binary_file(out / primary->host_path, host));
+    psd::test::must(psd::build_disc(out / "disc.json", dir / "rebuilt"));
+}
+
