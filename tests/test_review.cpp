@@ -2398,3 +2398,37 @@ TEST_CASE("manifest paths and output extensions keep their identity") {
     CHECK_FALSE(missing.ok());
     CHECK(psd::test::must(psd::sha256_file(dir / "album.iso")) == before);
 }
+
+TEST_CASE("playback metadata keeps a cooked image in a cue") {
+    const auto dir = psd::test::make_temp_dir("cooked_cue");
+    const auto disc = psd::test::must(psd::test::write_synthetic_disc(dir / "src"));
+    const auto out = dir / "out";
+    psd::test::must(psd::extract_disc(disc.iso_path, out, {}));
+    const auto iso_hash = psd::test::must(psd::sha256_file(disc.iso_path));
+    auto manifest = psd::test::must(psd::load_manifest(out / "disc.json"));
+    manifest.catalog = "4006381333931";
+    REQUIRE_FALSE(manifest.tracks.empty());
+    manifest.tracks.front().flags = "DCP";
+    manifest.tracks.front().extra_indexes.push_back(psd::ManifestIndex{2, "00:00:02"});
+    psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
+    const auto rebuilt = psd::test::must(psd::build_disc(out / "disc.json", dir / "album"));
+    CHECK(rebuilt.extension() == ".cue");
+    const auto cue = psd::test::must(psd::read_binary_file(rebuilt));
+    const std::string text(cue.begin(), cue.end());
+    CHECK(text.find("CATALOG 4006381333931") != std::string::npos);
+    CHECK(text.find("FLAGS DCP") != std::string::npos);
+    CHECK(text.find("INDEX 02 00:00:02") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(std::filesystem::path(rebuilt).replace_extension(".bin"))) == iso_hash);
+
+    manifest.catalog.clear();
+    manifest.tracks.front().flags.clear();
+    manifest.tracks.front().extra_indexes.clear();
+    manifest.tracks.front().type = "MODE2/2048";
+    psd::test::must(psd::save_manifest(manifest, out / "mode.json"));
+    const auto mode = psd::test::must(psd::build_disc(out / "mode.json", dir / "mode"));
+    CHECK(mode.extension() == ".cue");
+    const auto mode_cue = psd::test::must(psd::read_binary_file(mode));
+    const std::string mode_text(mode_cue.begin(), mode_cue.end());
+    CHECK(mode_text.find("MODE2/2048") != std::string::npos);
+    CHECK(psd::test::must(psd::sha256_file(std::filesystem::path(mode).replace_extension(".bin"))) == iso_hash);
+}

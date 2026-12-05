@@ -587,9 +587,15 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
             extra_audio = true;
         }
     }
-    const bool layout_needs_cue = extra_audio || data_track->pregap_sectors > 0 || !data_track->index00.empty() ||
-                                  data_track->file_lead_bytes > 0 || !data_track->pregap_command.empty() ||
-                                  !data_track->postgap_command.empty();
+    bool playback_metadata = !manifest.catalog.empty() || data_track->type != "MODE1/2048";
+    for (const auto& track : manifest.tracks) {
+        if (!track.flags.empty() || !track.isrc.empty() || !track.extra_indexes.empty()) {
+            playback_metadata = true;
+        }
+    }
+    const bool layout_needs_cue = extra_audio || playback_metadata || data_track->pregap_sectors > 0 ||
+                                  !data_track->index00.empty() || data_track->file_lead_bytes > 0 ||
+                                  !data_track->pregap_command.empty() || !data_track->postgap_command.empty();
     const bool standalone_iso = manifest.source_format == "iso_2048" && !layout_needs_cue;
     PSD_TRY(validate_file_layout(manifest, standalone_iso));
     std::filesystem::path prefix = output;
