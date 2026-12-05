@@ -3,6 +3,7 @@
 #include "psd/cdrom_sector.hpp"
 #include "psd/cue_sheet.hpp"
 #include "psd/manifest.hpp"
+#include "psd/sha256.hpp"
 #include "psd/util.hpp"
 
 #include <algorithm>
@@ -1073,7 +1074,10 @@ Result<std::filesystem::path> build_disc(const std::filesystem::path& manifest_p
                 PSD_TRY(read_exact(audio_input, from_track));
             }
             if (host != from_track) {
-                return Error{file.iso_path + " differs from " + audio->host_file + "; edit the track file"};
+                PSD_TRY_ASSIGN(current_track, sha256_file(audio_path));
+                if (current_track == audio->sha256) {
+                    return Error{file.iso_path + " differs from " + audio->host_file + "; edit the track file"};
+                }
             }
             continue;
         }
