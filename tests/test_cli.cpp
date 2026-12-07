@@ -213,6 +213,7 @@ TEST_CASE("psd cli extracts, inspects, rebuilds, and verifies") {
     const auto help = run_psd({L"--help"});
     CHECK(help.code == 0);
     CHECK(help.output.find("exe disasm") != std::string::npos);
+    CHECK(help.output.find("exe check") != std::string::npos);
     const auto usage = run_psd({L"disc"});
     CHECK(usage.code == 2);
 }

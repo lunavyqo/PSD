@@ -1,5 +1,6 @@
 #include "psd/builder.hpp"
 #include "psd/extractor.hpp"
+#include "psd/psx_check.hpp"
 #include "psd/psx_disasm.hpp"
 #include "psd/util.hpp"
 #include "psd/verifier.hpp"
@@ -175,7 +176,8 @@ int main(int argc, char** argv) {
         "  psd disc inspect game.cue --verify-ecc\n"
         "  psd disc build extracted/disc.json -o rebuilt\n"
         "  psd disc verify game.cue rebuilt.cue\n"
-        "  psd exe disasm SLUS_003.39 -o asm");
+        "  psd exe disasm SLUS_003.39 -o asm\n"
+        "  psd exe check -a asm SLUS_003.39");
 
     auto* disc = app.add_subcommand("disc", "Read, extract, rebuild, or verify a disc image");
     disc->alias("rom");
@@ -184,6 +186,7 @@ int main(int argc, char** argv) {
     std::string input;
     std::vector<std::string> exe_inputs;
     std::string output;
+    std::string asm_root;
     std::string manifest;
     std::string original;
     std::string rebuilt;
@@ -216,11 +219,14 @@ int main(int argc, char** argv) {
     verify->add_option("rebuilt", rebuilt, "Rebuilt disc image")->required();
     verify->add_option("--max-diffs", max_diffs, "Maximum differing sectors to describe")->default_val(10);
 
-    auto* exe = app.add_subcommand("exe", "Disassemble a PS-X EXE");
+    auto* exe = app.add_subcommand("exe", "Disassemble or check a PS-X EXE");
     exe->require_subcommand(1);
     auto* disasm = exe->add_subcommand("disasm", "Write MIPS assembly that rebuilds the executable");
     disasm->add_option("inputs", exe_inputs, "PS-X EXE files")->required()->expected(-1);
     disasm->add_option("-o,--output", output, "Directory for the assembly")->required();
+    auto* check = exe->add_subcommand("check", "Assemble the disassembly and compare it to the executable");
+    check->add_option("inputs", exe_inputs, "PS-X EXE files")->required()->expected(-1);
+    check->add_option("-a,--asm", asm_root, "Directory of the disassembly")->required();
 
     try {
 #ifdef _WIN32
@@ -325,6 +331,35 @@ int main(int argc, char** argv) {
                 fmt::print("gp {:08X}\nwrote {}\n", value.gp, psd::path_to_utf8(destination));
             }
             return 0;
+        }
+        if (check->parsed()) {
+            const bool separate = exe_inputs.size() > 1;
+            bool matched = true;
+            for (const auto& exe_input : exe_inputs) {
+                const auto exe_path = psd::path_from_utf8(exe_input);
+                auto directory = psd::path_from_utf8(asm_root);
+                if (separate) {
+                    directory /= exe_path.filename();
+                }
+                const auto bytes = psd::read_binary_file(exe_path);
+                if (!bytes) {
+                    fmt::print(stderr, "{}\n", bytes.message());
+                    return 1;
+                }
+                const auto result = psd::check_psx_assembly(directory, bytes.value());
+                if (!result) {
+                    fmt::print(stderr, "{}\n", result.message());
+                    return 1;
+                }
+                const auto name = psd::path_to_utf8(exe_path.filename());
+                if (!result.value().match) {
+                    fmt::print(stderr, "mismatch {} at {:X}\n", name, result.value().mismatch_at);
+                    matched = false;
+                    continue;
+                }
+                fmt::print("match {} {}\n", name, bytes.value().size());
+            }
+            return matched ? 0 : 1;
         }
     } catch (const std::exception& exception) {
         fmt::print(stderr, "{}\n", exception.what());
