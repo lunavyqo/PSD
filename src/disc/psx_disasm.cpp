@@ -141,6 +141,11 @@ bool is_return(std::uint32_t word) {
            ((word >> 11U) & 31U) == 0 && ((word >> 6U) & 31U) == 0;
 }
 
+bool is_jump_register(std::uint32_t word) {
+    return opcode(word) == 0 && (word & 63U) == 0x08U && register_t(word) == 0 && ((word >> 11U) & 31U) == 0 &&
+           ((word >> 6U) & 31U) == 0;
+}
+
 bool is_prologue(std::uint32_t word) {
     const auto immediate = static_cast<std::int32_t>(static_cast<std::int16_t>(word & 0xFFFFU));
     return opcode(word) == 0x09U && register_s(word) == 29U && register_t(word) == 29U && immediate < 0;
@@ -190,6 +195,164 @@ std::uint32_t call_target(const CodeWord& code) {
 
 std::size_t word_index(std::uint32_t text_address, std::uint32_t address) {
     return (static_cast<std::size_t>(address) - text_address) / 4U;
+}
+
+bool is_conditional_branch(std::uint32_t word) {
+    const auto operation = opcode(word);
+    if (operation == 0x04U || operation == 0x05U) {
+        return true;
+    }
+    if ((operation == 0x06U || operation == 0x07U) && register_t(word) == 0) {
+        return true;
+    }
+    if (operation == 0x01U) {
+        const auto kind = register_t(word);
+        return kind == 0x00U || kind == 0x01U;
+    }
+    return false;
+}
+
+std::uint32_t branch_target_address(const CodeWord& code) {
+    if (!is_conditional_branch(code.word)) {
+        return 0;
+    }
+    const auto immediate = static_cast<std::int32_t>(static_cast<std::int16_t>(code.word & 0xFFFFU));
+    return static_cast<std::uint32_t>(static_cast<std::int64_t>(code.address) + 4 + (static_cast<std::int64_t>(immediate) << 2));
+}
+
+std::int32_t sign_extend_16(std::uint32_t word) {
+    return static_cast<std::int32_t>(static_cast<std::int16_t>(word & 0xFFFFU));
+}
+
+bool read_mapped_word(std::span<const std::uint8_t> exe, std::uint32_t load_addr, std::uint32_t address, std::uint32_t& value) {
+    if (address < load_addr) {
+        return false;
+    }
+    const auto offset = static_cast<std::uint64_t>(address - load_addr) + kHeaderSize;
+    if (offset + 4U > exe.size()) {
+        return false;
+    }
+    value = read_word(exe, static_cast<std::size_t>(offset));
+    return true;
+}
+
+struct RegValue {
+    bool known = false;
+    std::uint32_t value = 0;
+};
+
+void clear_caller_saved(RegValue regs[32]) {
+    for (int index = 1; index <= 15; ++index) {
+        regs[index].known = false;
+    }
+    regs[24].known = false;
+    regs[25].known = false;
+    regs[31].known = false;
+}
+
+void clear_registers(RegValue regs[32]) {
+    for (int index = 1; index < 32; ++index) {
+        regs[index].known = false;
+    }
+}
+
+void write_register(RegValue regs[32], std::uint32_t index, bool known, std::uint32_t value) {
+    if (index == 0 || index >= 32U) {
+        return;
+    }
+    regs[index].known = known;
+    regs[index].value = value;
+}
+
+void track_register(RegValue regs[32], std::uint32_t word, std::span<const std::uint8_t> exe, std::uint32_t load_addr) {
+    const auto operation = opcode(word);
+    const auto source = register_s(word);
+    const auto target = register_t(word);
+    const auto immediate = static_cast<std::uint32_t>(sign_extend_16(word));
+    if (operation == 0x0FU && source == 0) {
+        write_register(regs, target, true, (word & 0xFFFFU) << 16U);
+        return;
+    }
+    if (operation == 0x09U || operation == 0x08U) {
+        if (source == 0) {
+            write_register(regs, target, true, immediate);
+        } else if (regs[source].known) {
+            write_register(regs, target, true, regs[source].value + immediate);
+        } else {
+            write_register(regs, target, false, 0);
+        }
+        return;
+    }
+    if (operation == 0x0DU || operation == 0x0CU || operation == 0x0EU) {
+        const auto mask = word & 0xFFFFU;
+        if (source == 0) {
+            write_register(regs, target, true, operation == 0x0CU ? 0 : mask);
+        } else if (regs[source].known) {
+            std::uint32_t value = regs[source].value;
+            if (operation == 0x0CU) {
+                value &= mask;
+            } else if (operation == 0x0DU) {
+                value |= mask;
+            } else {
+                value ^= mask;
+            }
+            write_register(regs, target, true, value);
+        } else {
+            write_register(regs, target, false, 0);
+        }
+        return;
+    }
+    if (operation == 0x23U) {
+        std::uint32_t loaded = 0;
+        const auto address = (source == 0 ? 0 : regs[source].value) + immediate;
+        if ((source == 0 || regs[source].known) && read_mapped_word(exe, load_addr, address, loaded)) {
+            write_register(regs, target, true, loaded);
+        } else {
+            write_register(regs, target, false, 0);
+        }
+        return;
+    }
+    if (operation >= 0x20U && operation <= 0x26U) {
+        write_register(regs, target, false, 0);
+        return;
+    }
+    if (operation == 0x00U) {
+        const auto funct = word & 63U;
+        const auto dest = (word >> 11U) & 31U;
+        if (funct == 0x21U || funct == 0x20U || funct == 0x25U || funct == 0x24U) {
+            if (regs[source].known && regs[target].known) {
+                std::uint32_t value = 0;
+                if (funct == 0x21U || funct == 0x20U) {
+                    value = regs[source].value + regs[target].value;
+                } else if (funct == 0x25U) {
+                    value = regs[source].value | regs[target].value;
+                } else {
+                    value = regs[source].value & regs[target].value;
+                }
+                write_register(regs, dest, true, value);
+            } else if ((funct == 0x25U || funct == 0x24U) && (source == 0 || target == 0)) {
+                const auto known_source = source == 0 ? target : source;
+                write_register(regs, dest, regs[known_source].known, regs[known_source].value);
+            } else {
+                write_register(regs, dest, false, 0);
+            }
+            return;
+        }
+        if (funct == 0x08U || funct == 0x18U || funct == 0x19U || funct == 0x1AU || funct == 0x1BU || funct == 0x0CU || funct == 0x0DU) {
+            return;
+        }
+        if (dest != 0) {
+            write_register(regs, dest, false, 0);
+        }
+        return;
+    }
+    if (operation == 0x02U || operation == 0x03U || is_conditional_branch(word) || operation == 0x06U || operation == 0x07U ||
+        operation == 0x01U) {
+        return;
+    }
+    if (word != 0) {
+        clear_caller_saved(regs);
+    }
 }
 
 std::uint32_t function_limit(const std::vector<CodeWord>& words, std::size_t from, std::size_t until, std::uint32_t limit) {
@@ -290,59 +453,149 @@ Result<std::vector<PsxFunction>> find_psx_functions(std::span<const std::uint8_t
     const auto in_text = [&](std::uint32_t address) {
         return address >= text_address && address < text_limit && ((address - text_address) % 4U) == 0;
     };
+    std::vector<int> covered(words.size(), 0);
+    for (std::size_t index = 0; index < words.size(); ++index) {
+        const auto target = branch_target_address(words[index]);
+        if (target <= words[index].address || !in_text(target)) {
+            continue;
+        }
+        const auto begin = index + 1U;
+        const auto end = word_index(text_address, target);
+        if (begin <= end && end < words.size()) {
+            ++covered[begin];
+            if (end + 1U < covered.size()) {
+                --covered[end + 1U];
+            }
+        }
+    }
+    for (std::size_t index = 1; index < covered.size(); ++index) {
+        covered[index] += covered[index - 1U];
+    }
+
+    std::vector<bool> boundary(words.size(), false);
+    bool next_boundary = true;
+    bool prefix = true;
+    bool return_delay = false;
+    for (std::size_t index = 0; index < words.size(); ++index) {
+        const auto word = words[index].word;
+        const auto operation = opcode(word);
+        const auto coprocessor = operation == 0x10U || operation == 0x11U || operation == 0x12U;
+        const auto decoded = disassemble_mips(word, words[index].address);
+        const auto data_word = word != 0 && !coprocessor && decoded.text.starts_with(".word");
+        const auto padding = word == 0 || is_zero_base_memory(word) || data_word;
+        if (prefix && padding) {
+            continue;
+        }
+        if (prefix) {
+            boundary[index] = true;
+            prefix = false;
+            next_boundary = false;
+        } else if (next_boundary && !padding) {
+            boundary[index] = true;
+            next_boundary = false;
+        } else if (next_boundary && padding) {
+            continue;
+        }
+        if (data_word) {
+            next_boundary = true;
+            continue;
+        }
+        if (return_delay) {
+            return_delay = false;
+            next_boundary = true;
+        } else if (!words[index].delay_slot && is_return(word)) {
+            return_delay = true;
+        }
+    }
+
+    RegValue registers[32];
+    registers[0].known = true;
+    std::set<std::uint32_t> call_targets;
+    std::set<std::uint32_t> direct_calls;
+    for (std::size_t index = 0; index < words.size(); ++index) {
+        const auto& code = words[index];
+        if (!code.delay_slot) {
+            const auto direct = call_target(code);
+            if (direct != 0 && in_text(direct)) {
+                call_targets.insert(direct);
+                direct_calls.insert(direct);
+            }
+            if (opcode(code.word) == 0x02U) {
+                const auto target = ((code.address + 4U) & 0xF0000000U) | ((code.word & 0x03FFFFFFU) << 2U);
+                if (in_text(target)) {
+                    call_targets.insert(target);
+                }
+            }
+            if (opcode(code.word) == 0 && (code.word & 63U) == 0x09U && register_t(code.word) == 0 &&
+                ((code.word >> 6U) & 31U) == 0) {
+                const auto source = register_s(code.word);
+                if (registers[source].known && in_text(registers[source].value)) {
+                    call_targets.insert(registers[source].value);
+                    direct_calls.insert(registers[source].value);
+                }
+            }
+        }
+        track_register(registers, code.word, exe, layout.load_addr);
+        if (code.delay_slot) {
+            continue;
+        }
+        if (opcode(code.word) == 0x03U || (opcode(code.word) == 0 && (code.word & 63U) == 0x09U)) {
+            clear_caller_saved(registers);
+        } else if (is_return(code.word) || opcode(code.word) == 0x02U) {
+            clear_registers(registers);
+        } else if (is_conditional_branch(code.word)) {
+            clear_caller_saved(registers);
+        }
+    }
+
+    std::vector<std::size_t> cuts;
+    for (std::size_t index = 0; index < words.size(); ++index) {
+        if (boundary[index] && covered[index] == 0) {
+            cuts.push_back(index);
+        }
+    }
     std::set<std::uint32_t> starts;
     if (in_text(layout.entry)) {
         starts.insert(layout.entry);
     }
-    for (const auto& code : words) {
-        if (!code.delay_slot && is_prologue(code.word)) {
-            starts.insert(code.address);
+    for (std::size_t cut = 0; cut < cuts.size(); ++cut) {
+        const auto index = cuts[cut];
+        const auto address = words[index].address;
+        const auto until = cut + 1U < cuts.size() ? cuts[cut + 1U] : words.size();
+        if (call_targets.contains(address) || address == layout.entry) {
+            starts.insert(address);
+            continue;
         }
-        const auto target = call_target(code);
-        if (target != 0 && in_text(target)) {
-            starts.insert(target);
+        bool body = false;
+        const auto window = cut == 0 && until - index > 12U ? index + 12U : until;
+        for (std::size_t word_at = index; word_at < window; ++word_at) {
+            if (is_prologue(words[word_at].word) || (!words[word_at].delay_slot && is_return(words[word_at].word))) {
+                body = true;
+                break;
+            }
+        }
+        if (body) {
+            starts.insert(address);
         }
     }
-
-    bool grew = true;
-    while (grew) {
-        grew = false;
-        const std::vector<std::uint32_t> ordered(starts.begin(), starts.end());
-        for (std::size_t index = 0; index < ordered.size(); ++index) {
-            const auto limit = index + 1U < ordered.size() ? ordered[index + 1U] : text_limit;
-            const auto from = word_index(text_address, ordered[index]);
-            const auto until = word_index(text_address, limit);
-            const auto end = function_limit(words, from, until, limit);
-            if (end >= limit) {
-                continue;
-            }
-            bool returns = false;
-            std::uint32_t candidate = 0;
-            bool found_candidate = false;
-            for (std::size_t word_at = word_index(text_address, end); word_at < until; ++word_at) {
-                if (!words[word_at].delay_slot && is_return(words[word_at].word)) {
-                    returns = true;
-                }
-                if (!found_candidate && words[word_at].word != 0 && !words[word_at].delay_slot &&
-                    !is_zero_base_memory(words[word_at].word)) {
-                    candidate = words[word_at].address;
-                    found_candidate = true;
-                }
-            }
-            if (found_candidate && returns && candidate < limit && !starts.contains(candidate)) {
-                bool returns_after = false;
-                for (std::size_t word_at = word_index(text_address, candidate); word_at < until; ++word_at) {
-                    if (!words[word_at].delay_slot && is_return(words[word_at].word)) {
-                        returns_after = true;
-                        break;
-                    }
-                }
-                if (returns_after) {
-                    starts.insert(candidate);
-                    grew = true;
-                    break;
-                }
-            }
+    for (const auto target : direct_calls) {
+        if (!in_text(target)) {
+            continue;
+        }
+        const auto index = word_index(text_address, target);
+        if (index >= words.size() || covered[index] != 0 || words[index].delay_slot) {
+            continue;
+        }
+        auto cursor = index;
+        auto skipped = 0;
+        while (cursor > 0 && words[cursor - 1U].word == 0 && skipped < 4) {
+            --cursor;
+            ++skipped;
+        }
+        const auto after_jump = (cursor > 0 && is_jump_register(words[cursor - 1U].word)) ||
+                                (cursor > 1U && words[cursor - 1U].delay_slot && is_jump_register(words[cursor - 2U].word));
+        if (boundary[index] || after_jump) {
+            starts.insert(target);
         }
     }
 
