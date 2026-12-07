@@ -182,6 +182,7 @@ int main(int argc, char** argv) {
     disc->require_subcommand(1);
 
     std::string input;
+    std::vector<std::string> exe_inputs;
     std::string output;
     std::string manifest;
     std::string original;
@@ -218,7 +219,7 @@ int main(int argc, char** argv) {
     auto* exe = app.add_subcommand("exe", "Disassemble a PS-X EXE");
     exe->require_subcommand(1);
     auto* disasm = exe->add_subcommand("disasm", "Write MIPS assembly that rebuilds the executable");
-    disasm->add_option("input", input, "PS-X EXE file")->required();
+    disasm->add_option("inputs", exe_inputs, "PS-X EXE files")->required()->expected(-1);
     disasm->add_option("-o,--output", output, "Directory for the assembly")->required();
 
     try {
@@ -297,24 +298,32 @@ int main(int argc, char** argv) {
             return value.match ? 0 : 1;
         }
         if (disasm->parsed()) {
-            const auto bytes = psd::read_binary_file(psd::path_from_utf8(input));
-            if (!bytes) {
-                fmt::print(stderr, "{}\n", bytes.message());
-                return 1;
+            const bool separate = exe_inputs.size() > 1;
+            for (const auto& exe_input : exe_inputs) {
+                const auto exe_path = psd::path_from_utf8(exe_input);
+                const auto bytes = psd::read_binary_file(exe_path);
+                if (!bytes) {
+                    fmt::print(stderr, "{}\n", bytes.message());
+                    return 1;
+                }
+                auto destination = psd::path_from_utf8(output);
+                if (separate) {
+                    destination /= exe_path.filename();
+                }
+                const auto layout = psd::write_psx_disassembly(destination, bytes.value());
+                if (!layout) {
+                    fmt::print(stderr, "{}\n", layout.message());
+                    return 1;
+                }
+                const auto& value = layout.value();
+                fmt::print("load {:08X}\nentry {:08X}\n", value.load_addr, value.entry);
+                if (value.found_text) {
+                    fmt::print("text {:X}-{:X}\n", value.text_begin, value.text_end);
+                } else {
+                    fmt::print("text none\n");
+                }
+                fmt::print("gp {:08X}\nwrote {}\n", value.gp, psd::path_to_utf8(destination));
             }
-            const auto layout = psd::write_psx_disassembly(psd::path_from_utf8(output), bytes.value());
-            if (!layout) {
-                fmt::print(stderr, "{}\n", layout.message());
-                return 1;
-            }
-            const auto& value = layout.value();
-            fmt::print("load {:08X}\nentry {:08X}\n", value.load_addr, value.entry);
-            if (value.found_text) {
-                fmt::print("text {:X}-{:X}\n", value.text_begin, value.text_end);
-            } else {
-                fmt::print("text none\n");
-            }
-            fmt::print("gp {:08X}\nwrote {}\n", value.gp, output);
             return 0;
         }
     } catch (const std::exception& exception) {

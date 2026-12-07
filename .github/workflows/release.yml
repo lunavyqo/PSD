@@ -21,13 +21,35 @@ jobs:
           - os: windows-latest
             compiler: clang++
             link: "-static"
+            mingw: x86_64
             exe: build/release/psd.exe
-            asset: psd.exe
+            asset: psd-windows-x64.exe
+          - os: windows-11-arm
+            compiler: clang++
+            link: "-static"
+            mingw: aarch64
+            exe: build/release/psd.exe
+            asset: psd-windows-arm64.exe
           - os: ubuntu-24.04
             compiler: g++
             link: "-static-libstdc++ -static-libgcc"
             exe: build/release/psd
             asset: psd-linux-x64
+          - os: ubuntu-24.04-arm
+            compiler: g++
+            link: "-static-libstdc++ -static-libgcc"
+            exe: build/release/psd
+            asset: psd-linux-arm64
+          - os: macos-15-intel
+            compiler: clang++
+            link: ""
+            exe: build/release/psd
+            asset: psd-macos-x64
+          - os: macos-15
+            compiler: clang++
+            link: ""
+            exe: build/release/psd
+            asset: psd-macos-arm64
     steps:
       - uses: actions/checkout@v4
 
@@ -37,7 +59,7 @@ jobs:
         run: |
           $root = Join-Path $env:RUNNER_TEMP "llvm-mingw"
           $zip = Join-Path $env:RUNNER_TEMP "llvm-mingw.zip"
-          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20260616/llvm-mingw-20260616-ucrt-x86_64.zip" -OutFile $zip
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20260616/llvm-mingw-20260616-ucrt-${{ matrix.mingw }}.zip" -OutFile $zip
           Expand-Archive $zip -DestinationPath $root
           $bin = Join-Path (Get-ChildItem $root -Directory | Select-Object -First 1).FullName "bin"
           Add-Content -Path $env:GITHUB_PATH -Value $bin
@@ -50,6 +72,10 @@ jobs:
       - name: Install Ninja
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ninja-build g++
+
+      - name: Install Ninja
+        if: runner.os == 'macOS'
+        run: brew install ninja
 
       - name: Build and test
         shell: bash
@@ -86,7 +112,15 @@ jobs:
 
       - name: Checksums
         working-directory: dist
-        run: sha256sum psd.exe psd-linux-x64 > SHA256SUMS
+        run: |
+          sha256sum \
+            psd-windows-x64.exe \
+            psd-windows-arm64.exe \
+            psd-linux-x64 \
+            psd-linux-arm64 \
+            psd-macos-x64 \
+            psd-macos-arm64 \
+            > SHA256SUMS
 
       - name: Publish
         working-directory: dist
@@ -94,8 +128,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
-            psd.exe \
+            psd-windows-x64.exe \
+            psd-windows-arm64.exe \
             psd-linux-x64 \
+            psd-linux-arm64 \
+            psd-macos-x64 \
+            psd-macos-arm64 \
             SHA256SUMS \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes

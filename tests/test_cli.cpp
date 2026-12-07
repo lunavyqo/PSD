@@ -233,6 +233,17 @@ TEST_CASE("psd exe disasm writes assembly for a PS-X EXE") {
     CHECK(result.output.find("text none") != std::string::npos);
     CHECK(std::filesystem::exists(dir / "asm" / "text.s"));
     CHECK(std::filesystem::exists(dir / "asm" / "executable.ld"));
+
+    const auto other_path = dir / "OTHER.EXE";
+    const auto other = psd::write_binary_file(other_path, exe);
+    REQUIRE(other.ok());
+    const auto many = run_psd({L"exe", L"disasm", L"-o", (dir / "all").wstring(), exe_path.wstring(), other_path.wstring()});
+    if (many.code != 0) {
+        throw std::runtime_error(many.output);
+    }
+    CHECK(std::filesystem::exists(dir / "all" / "MAIN.EXE" / "text.s"));
+    CHECK(std::filesystem::exists(dir / "all" / "OTHER.EXE" / "executable.ld"));
+    CHECK_FALSE(std::filesystem::exists(dir / "all" / "text.s"));
 }
 
 #if defined(_WIN32)
