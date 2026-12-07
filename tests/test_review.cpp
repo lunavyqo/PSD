@@ -2367,9 +2367,9 @@ TEST_CASE("manifest paths and output extensions keep their identity") {
     }
     REQUIRE(renamed_file);
     psd::test::must(psd::save_manifest(manifest, out / "disc.json"));
-    psd::test::must(psd::build_disc(out / "disc.json", dir / "album.ISO"));
+    const auto built = psd::test::must(psd::build_disc(out / "disc.json", dir / "album.ISO"));
     CHECK_FALSE(std::filesystem::exists(dir / "album.ISO.iso"));
-    const auto image = psd::test::must(psd::read_binary_file(dir / "album.iso"));
+    const auto image = psd::test::must(psd::read_binary_file(built));
     CHECK(image == psd::test::must(psd::read_binary_file(disc.iso_path)));
 
     const auto cue_out = dir / "cue-out";
@@ -2393,10 +2393,10 @@ TEST_CASE("manifest paths and output extensions keep their identity") {
         }
     }
     psd::test::must(psd::save_manifest(manifest, out / "missing.json"));
-    const auto before = psd::test::must(psd::sha256_file(dir / "album.iso"));
+    const auto before = psd::test::must(psd::sha256_file(built));
     const auto missing = psd::build_disc(out / "missing.json", dir / "album.ISO");
     CHECK_FALSE(missing.ok());
-    CHECK(psd::test::must(psd::sha256_file(dir / "album.iso")) == before);
+    CHECK(psd::test::must(psd::sha256_file(built)) == before);
 }
 
 TEST_CASE("playback metadata keeps a cooked image in a cue") {
