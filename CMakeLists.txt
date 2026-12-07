@@ -91,6 +91,7 @@ add_library(psd_core STATIC
     src/disc/disc_image.cpp
     src/disc/iso9660.cpp
     src/disc/psx_exe.cpp
+    src/disc/mips.cpp
     src/disc/manifest.cpp
     src/disc/extractor.cpp
     src/disc/verifier.cpp
@@ -117,6 +118,7 @@ add_executable(psd_tests
     tests/test_disc_image.cpp
     tests/test_iso9660.cpp
     tests/test_psx_exe.cpp
+    tests/test_mips.cpp
     tests/test_manifest.cpp
     tests/test_extractor.cpp
     tests/test_verifier.cpp
