@@ -4,6 +4,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -65,6 +66,247 @@ TEST_CASE("ps-x disassembly finds the code run and the gp assignment") {
     CHECK(layout.value().text_end == 0x820 + 50U * 4U);
     CHECK(layout.value().gp == 0x8004FFF0U);
     CHECK(layout.value().load_addr == 0x80010000U);
+}
+
+std::vector<std::uint8_t> executable_with_functions() {
+    std::vector<std::uint8_t> bytes(0x800, 0);
+    const char magic[] = {'P', 'S', '-', 'X', ' ', 'E', 'X', 'E'};
+    std::memcpy(bytes.data(), magic, sizeof(magic));
+    const auto load = 0x80010000U;
+    for (int index = 0; index < 40; ++index) {
+        append_u32(bytes, index % 2 == 0 ? 0x3C020000U : 0x34420000U);
+    }
+    const auto address_of = [&](std::size_t file_offset) {
+        return load + static_cast<std::uint32_t>(file_offset - 0x800U);
+    };
+    const auto function_a = bytes.size();
+    append_u32(bytes, 0x27BDFFF0U);
+    append_u32(bytes, 0xAFBF000CU);
+    const auto function_b = function_a + 7U * 4U;
+    const auto target_b = address_of(function_b);
+    append_u32(bytes, 0x0C000000U | ((target_b >> 2U) & 0x03FFFFFFU));
+    append_u32(bytes, 0);
+    append_u32(bytes, 0x8FBF000CU);
+    append_u32(bytes, 0x03E00008U);
+    append_u32(bytes, 0x27BD0010U);
+    append_u32(bytes, 0x03E00008U);
+    append_u32(bytes, 0);
+    append_u32(bytes, 0);
+    append_u32(bytes, 0);
+    append_u32(bytes, 0x27BDFFF0U);
+    append_u32(bytes, 0x10800003U);
+    append_u32(bytes, 0);
+    append_u32(bytes, 0x03E00008U);
+    append_u32(bytes, 0x27BD0010U);
+    append_u32(bytes, 0x03E00008U);
+    append_u32(bytes, 0x27BD0010U);
+    append_u32(bytes, 0xFFFFFFFFU);
+    store_u32(bytes, 0x10, address_of(function_a));
+    store_u32(bytes, 0x18, load);
+    store_u32(bytes, 0x1C, static_cast<std::uint32_t>(bytes.size() - 0x800U));
+    return bytes;
+}
+
+TEST_CASE("ps-x functions keep an early return inside the same function") {
+    const auto exe = executable_with_functions();
+    const auto functions = psd::find_psx_functions(exe);
+    REQUIRE(functions.ok());
+    REQUIRE(functions.value().size() == 3);
+    CHECK(functions.value()[0].address == 0x800100A0U);
+    CHECK(functions.value()[0].size == 0x1CU);
+    CHECK(functions.value()[0].name == "entry_800100A0");
+    CHECK(functions.value()[1].address == 0x800100BCU);
+    CHECK(functions.value()[1].size == 0x08U);
+    CHECK(functions.value()[1].name == "func_800100BC");
+    CHECK(functions.value()[2].address == 0x800100CCU);
+    CHECK(functions.value()[2].size == 0x1CU);
+    CHECK(functions.value()[2].name == "func_800100CC");
+
+    const auto directory = std::filesystem::temp_directory_path() / "psd-functions-synthetic";
+    const auto written = psd::write_psx_disassembly(directory, exe);
+    REQUIRE(written.ok());
+    CHECK(written.value().function_count == 3);
+    const auto text = psd::read_binary_file(directory / "text.s");
+    REQUIRE(text.ok());
+    const auto listing = std::string(text.value().begin(), text.value().end());
+    CHECK(listing.find("entry_800100A0:\n") != std::string::npos);
+    CHECK(listing.find("func_800100BC:\n") != std::string::npos);
+    CHECK(listing.find("func_800100CC:\n") != std::string::npos);
+    const auto list = psd::read_binary_file(directory / "functions.txt");
+    REQUIRE(list.ok());
+    const auto lines = std::string(list.value().begin(), list.value().end());
+    CHECK(lines == "800100A0 0000001C entry_800100A0\n800100BC 00000008 func_800100BC\n800100CC 0000001C func_800100CC\n");
+}
+
+TEST_CASE("a jump or prologue inside a function does not start another one") {
+    std::vector<std::uint8_t> bytes(0x800, 0);
+    const char magic[] = {'P', 'S', '-', 'X', ' ', 'E', 'X', 'E'};
+    std::memcpy(bytes.data(), magic, sizeof(magic));
+    const auto load = 0x80010000U;
+    for (int index = 0; index < 40; ++index) {
+        append_u32(bytes, index % 2 == 0 ? 0x3C020000U : 0x34420000U);
+    }
+    const auto address_of = [&](std::size_t file_offset) {
+        return load + static_cast<std::uint32_t>(file_offset - 0x800U);
+    };
+    const auto entry = bytes.size();
+    append_u32(bytes, 0x27BDFFE0U);
+    append_u32(bytes, 0xAFBF001CU);
+    const auto middle = entry + 4U * 4U;
+    append_u32(bytes, 0x0C000000U | ((address_of(middle) >> 2U) & 0x03FFFFFFU));
+    append_u32(bytes, 0);
+    append_u32(bytes, 0x27BDFFF8U);
+    append_u32(bytes, 0);
+    const auto ahead = entry + 8U * 4U;
+    append_u32(bytes, 0x08000000U | ((address_of(ahead) >> 2U) & 0x03FFFFFFU));
+    append_u32(bytes, 0);
+    append_u32(bytes, 0x8FBF001CU);
+    const auto leaf = entry + 15U * 4U;
+    append_u32(bytes, 0x3C020001U);
+    append_u32(bytes, 0x24420000U | (address_of(leaf) & 0xFFFFU));
+    append_u32(bytes, 0x0040F809U);
+    append_u32(bytes, 0);
+    append_u32(bytes, 0x03E00008U);
+    append_u32(bytes, 0x27BD0020U);
+    append_u32(bytes, 0x03E00008U);
+    append_u32(bytes, 0);
+    append_u32(bytes, 0xFFFFFFFFU);
+    store_u32(bytes, 0x10, address_of(entry));
+    store_u32(bytes, 0x18, load);
+    store_u32(bytes, 0x1C, static_cast<std::uint32_t>(bytes.size() - 0x800U));
+
+    const auto functions = psd::find_psx_functions(bytes);
+    REQUIRE(functions.ok());
+    REQUIRE(functions.value().size() == 2);
+    CHECK(functions.value()[0].address == address_of(entry));
+    CHECK(functions.value()[0].name == "entry_800100A0");
+    CHECK(functions.value()[0].size == address_of(leaf) - address_of(entry));
+    CHECK(functions.value()[1].address == address_of(leaf));
+    CHECK(functions.value()[1].size == 8);
+    CHECK(functions.value()[1].name == "func_800100DC");
+}
+
+TEST_CASE("a prologue in a branch delay slot starts at the earlier instruction") {
+    std::vector<std::uint8_t> bytes(0x800, 0);
+    const char magic[] = {'P', 'S', '-', 'X', ' ', 'E', 'X', 'E'};
+    std::memcpy(bytes.data(), magic, sizeof(magic));
+    const auto load = 0x80010000U;
+    for (int index = 0; index < 40; ++index) {
+        append_u32(bytes, index % 2 == 0 ? 0x3C020000U : 0x34420000U);
+    }
+    const auto address_of = [&](std::size_t file_offset) {
+        return load + static_cast<std::uint32_t>(file_offset - 0x800U);
+    };
+    const auto leaf = bytes.size();
+    append_u32(bytes, 0x03E00008U);
+    append_u32(bytes, 0);
+    const auto body = bytes.size();
+    append_u32(bytes, 0x30420001U);
+    append_u32(bytes, 0x14820003U);
+    append_u32(bytes, 0x27BDFFF0U);
+    append_u32(bytes, 0xAFBF000CU);
+    append_u32(bytes, 0x8FBF000CU);
+    append_u32(bytes, 0x03E00008U);
+    append_u32(bytes, 0x27BD0010U);
+    append_u32(bytes, 0xFFFFFFFFU);
+    store_u32(bytes, 0x10, address_of(body));
+    store_u32(bytes, 0x18, load);
+    store_u32(bytes, 0x1C, static_cast<std::uint32_t>(bytes.size() - 0x800U));
+
+    const auto functions = psd::find_psx_functions(bytes);
+    REQUIRE(functions.ok());
+    REQUIRE(functions.value().size() == 1);
+    CHECK(functions.value()[0].address == address_of(body));
+    CHECK(functions.value()[0].name == "entry_800100A8");
+    CHECK(functions.value()[0].size == 0x1C);
+    const auto prologue = address_of(body) + 8U;
+    CHECK(std::none_of(functions.value().begin(), functions.value().end(), [&](const psd::PsxFunction& function) {
+        return function.address == prologue || function.address == address_of(leaf);
+    }));
+}
+
+TEST_CASE("a called stub after jr stays its own function") {
+    std::vector<std::uint8_t> bytes(0x800, 0);
+    const char magic[] = {'P', 'S', '-', 'X', ' ', 'E', 'X', 'E'};
+    std::memcpy(bytes.data(), magic, sizeof(magic));
+    const auto load = 0x80010000U;
+    for (int index = 0; index < 40; ++index) {
+        append_u32(bytes, index % 2 == 0 ? 0x3C020000U : 0x34420000U);
+    }
+    const auto address_of = [&](std::size_t file_offset) {
+        return load + static_cast<std::uint32_t>(file_offset - 0x800U);
+    };
+    const auto entry = bytes.size();
+    const auto first = entry + 9U * 4U;
+    const auto second = entry + 13U * 4U;
+    append_u32(bytes, 0x27BDFFF0U);
+    append_u32(bytes, 0xAFBF000CU);
+    append_u32(bytes, 0x0C000000U | ((address_of(first) >> 2U) & 0x03FFFFFFU));
+    append_u32(bytes, 0);
+    append_u32(bytes, 0x0C000000U | ((address_of(second) >> 2U) & 0x03FFFFFFU));
+    append_u32(bytes, 0);
+    append_u32(bytes, 0x8FBF000CU);
+    append_u32(bytes, 0x03E00008U);
+    append_u32(bytes, 0x27BD0010U);
+    append_u32(bytes, 0x240A00A0U);
+    append_u32(bytes, 0x01400008U);
+    append_u32(bytes, 0x24090001U);
+    append_u32(bytes, 0);
+    append_u32(bytes, 0x240A00A0U);
+    append_u32(bytes, 0x01400008U);
+    append_u32(bytes, 0x24090002U);
+    append_u32(bytes, 0);
+    append_u32(bytes, 0xFFFFFFFFU);
+    store_u32(bytes, 0x10, address_of(entry));
+    store_u32(bytes, 0x18, load);
+    store_u32(bytes, 0x1C, static_cast<std::uint32_t>(bytes.size() - 0x800U));
+
+    const auto functions = psd::find_psx_functions(bytes);
+    REQUIRE(functions.ok());
+    REQUIRE(functions.value().size() == 3);
+    CHECK(functions.value()[0].address == address_of(entry));
+    CHECK(functions.value()[0].size == address_of(first) - address_of(entry));
+    CHECK(functions.value()[1].address == address_of(first));
+    CHECK(functions.value()[1].size == 0x10);
+    CHECK(functions.value()[2].address == address_of(second));
+    CHECK(functions.value()[2].size == 0x10);
+}
+
+TEST_CASE("code after a data word starts a new function") {
+    std::vector<std::uint8_t> bytes(0x800, 0);
+    const char magic[] = {'P', 'S', '-', 'X', ' ', 'E', 'X', 'E'};
+    std::memcpy(bytes.data(), magic, sizeof(magic));
+    const auto load = 0x80010000U;
+    for (int index = 0; index < 40; ++index) {
+        append_u32(bytes, index % 2 == 0 ? 0x3C020000U : 0x34420000U);
+    }
+    const auto address_of = [&](std::size_t file_offset) {
+        return load + static_cast<std::uint32_t>(file_offset - 0x800U);
+    };
+    const auto entry = bytes.size();
+    append_u32(bytes, 0x24020004U);
+    append_u32(bytes, 0x0000004DU);
+    append_u32(bytes, 0x00200000U);
+    append_u32(bytes, 0x00200000U);
+    append_u32(bytes, 0x00200000U);
+    append_u32(bytes, 0x00200000U);
+    const auto body = bytes.size();
+    append_u32(bytes, 0x27BDFFF0U);
+    append_u32(bytes, 0x03E00008U);
+    append_u32(bytes, 0x27BD0010U);
+    append_u32(bytes, 0xFFFFFFFFU);
+    store_u32(bytes, 0x10, address_of(entry));
+    store_u32(bytes, 0x18, load);
+    store_u32(bytes, 0x1C, static_cast<std::uint32_t>(bytes.size() - 0x800U));
+
+    const auto functions = psd::find_psx_functions(bytes);
+    REQUIRE(functions.ok());
+    REQUIRE(functions.value().size() == 2);
+    CHECK(functions.value()[0].address == address_of(entry));
+    CHECK(functions.value()[0].name == "entry_800100A0");
+    CHECK(functions.value()[0].size == address_of(body) - address_of(entry));
+    CHECK(functions.value()[1].address == address_of(body));
+    CHECK(functions.value()[1].size == 0x0C);
 }
 
 TEST_CASE("ps-x disassembly assembles back to the executable") {
