@@ -93,6 +93,7 @@ add_library(psd_core STATIC
     src/disc/psx_exe.cpp
     src/disc/mips.cpp
     src/disc/psx_disasm.cpp
+    src/disc/psx_check.cpp
     src/disc/manifest.cpp
     src/disc/extractor.cpp
     src/disc/verifier.cpp

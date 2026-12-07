@@ -1,15 +1,11 @@
+#include "psd/psx_check.hpp"
 #include "psd/psx_disasm.hpp"
 #include "psd/util.hpp"
 
 #include <doctest/doctest.h>
 
-#include <algorithm>
-#include <cctype>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -58,57 +54,6 @@ std::vector<std::uint8_t> executable_with_code() {
     return bytes;
 }
 
-std::string to_wsl(const std::filesystem::path& path) {
-    const auto text = path.generic_string();
-    const auto drive = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
-    return std::string("/mnt/") + drive + text.substr(2);
-}
-
-bool exists_file(const std::filesystem::path& path) {
-    std::error_code error;
-    return std::filesystem::is_regular_file(path, error);
-}
-
-struct Assembler {
-    std::string as;
-    std::string ld;
-    std::string objcopy;
-    std::string library;
-};
-
-std::optional<Assembler> find_assembler() {
-    std::filesystem::path prefix;
-    if (const char* env = std::getenv("MIPSEL_PREFIX")) {
-        prefix = psd::path_from_utf8(env);
-    } else {
-        prefix = std::filesystem::temp_directory_path() / "mipsel-tools" / "usr";
-    }
-    const auto as = prefix / "bin" / "mipsel-linux-gnu-as";
-    if (!exists_file(as)) {
-        return std::nullopt;
-    }
-    Assembler tools;
-    const auto bin = prefix / "bin";
-    tools.as = to_wsl(bin / "mipsel-linux-gnu-as");
-    tools.ld = to_wsl(bin / "mipsel-linux-gnu-ld");
-    tools.objcopy = to_wsl(bin / "mipsel-linux-gnu-objcopy");
-    tools.library = to_wsl(prefix / "lib" / "x86_64-linux-gnu");
-    return tools;
-}
-
-std::string quote_sh(const std::string& text) {
-    std::string quoted = "'";
-    for (const char character : text) {
-        if (character == '\'') {
-            quoted += "'\\''";
-        } else {
-            quoted.push_back(character);
-        }
-    }
-    quoted.push_back('\'');
-    return quoted;
-}
-
 }  // namespace
 
 TEST_CASE("ps-x disassembly finds the code run and the gp assignment") {
@@ -123,40 +68,16 @@ TEST_CASE("ps-x disassembly finds the code run and the gp assignment") {
 }
 
 TEST_CASE("ps-x disassembly assembles back to the executable") {
-    const auto assembler = find_assembler();
-    if (!assembler) {
-        return;
-    }
     const auto exe = executable_with_code();
     const auto directory = std::filesystem::temp_directory_path() / "psd-gas-synthetic";
     const auto written = psd::write_psx_disassembly(directory, exe);
     REQUIRE(written.ok());
-
-    const auto script = directory / "assemble.sh";
-    {
-        std::ofstream out(script, std::ios::binary);
-        const auto root = to_wsl(directory);
-        out << "#!/bin/bash\nset -eu\nexport LD_LIBRARY_PATH=" << quote_sh(assembler->library) << "\ncd "
-            << quote_sh(root) << "\nmkdir -p obj\n"
-            << "ASFLAGS='-EL -march=r3000 -mtune=r3000 -mabi=32 -G0 -no-pad-sections'\n"
-            << quote_sh(assembler->as) << " $ASFLAGS -o obj/header.o header.s\n"
-            << quote_sh(assembler->as) << " $ASFLAGS -o obj/rodata.o rodata.s\n"
-            << quote_sh(assembler->as) << " $ASFLAGS -o obj/text.o text.s\n"
-            << quote_sh(assembler->as) << " $ASFLAGS -o obj/data.o data.s\n"
-            << quote_sh(assembler->ld)
-            << " -EL -T executable.ld --no-check-sections -o obj/exe.elf obj/header.o obj/rodata.o obj/text.o "
-               "obj/data.o\n"
-            << quote_sh(assembler->objcopy) << " -O binary obj/exe.elf obj/exe.bin\n";
+    const auto checked = psd::check_psx_assembly(directory, exe);
+    if (!checked.ok() && checked.message().find("was not found") != std::string::npos) {
+        return;
     }
-    const auto command = std::string("wsl -e bash ") + to_wsl(script);
-    REQUIRE(std::system(command.c_str()) == 0);
-
-    const auto built = psd::read_binary_file(directory / "obj" / "exe.bin");
-    REQUIRE(built.ok());
-    REQUIRE(built.value().size() == exe.size());
-    const auto mismatch = std::mismatch(exe.begin(), exe.end(), built.value().begin());
-    if (mismatch.first != exe.end()) {
-        const auto offset = static_cast<std::size_t>(mismatch.first - exe.begin());
-        FAIL("first mismatch at 0x" << std::hex << offset);
+    REQUIRE(checked.ok());
+    if (!checked.value().match) {
+        FAIL("first mismatch at 0x" << std::hex << checked.value().mismatch_at);
     }
 }
