@@ -5,6 +5,7 @@
 #include <doctest/doctest.h>
 
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -211,8 +212,27 @@ TEST_CASE("psd cli extracts, inspects, rebuilds, and verifies") {
 
     const auto help = run_psd({L"--help"});
     CHECK(help.code == 0);
+    CHECK(help.output.find("exe disasm") != std::string::npos);
     const auto usage = run_psd({L"disc"});
     CHECK(usage.code == 2);
+}
+
+TEST_CASE("psd exe disasm writes assembly for a PS-X EXE") {
+    const auto dir = psd::test::make_temp_dir("disasm");
+    std::vector<std::uint8_t> exe(0x800, 0);
+    const char magic[] = {'P', 'S', '-', 'X', ' ', 'E', 'X', 'E'};
+    std::memcpy(exe.data(), magic, sizeof(magic));
+    exe[0x1B] = 0;
+    const auto exe_path = dir / "MAIN.EXE";
+    const auto wrote = psd::write_binary_file(exe_path, exe);
+    REQUIRE(wrote.ok());
+    const auto result = run_psd({L"exe", L"disasm", exe_path.wstring(), L"-o", (dir / "asm").wstring()});
+    if (result.code != 0) {
+        throw std::runtime_error(result.output);
+    }
+    CHECK(result.output.find("text none") != std::string::npos);
+    CHECK(std::filesystem::exists(dir / "asm" / "text.s"));
+    CHECK(std::filesystem::exists(dir / "asm" / "executable.ld"));
 }
 
 #if defined(_WIN32)
