@@ -1,5 +1,6 @@
 #include "psd/builder.hpp"
 #include "psd/extractor.hpp"
+#include "psd/psx_disasm.hpp"
 #include "psd/util.hpp"
 #include "psd/verifier.hpp"
 
@@ -165,7 +166,7 @@ std::vector<std::string> utf8_command_line() {
 #endif
 
 int main(int argc, char** argv) {
-    CLI::App app{"psd: PlayStation 1 disc extraction and rebuild"};
+    CLI::App app{"psd: PlayStation 1 disc and executable tools"};
     app.require_subcommand(1);
     app.set_version_flag("--version", "0.1.0");
     app.footer(
@@ -173,7 +174,8 @@ int main(int argc, char** argv) {
         "  psd rom extract game.cue -o extracted --verify-ecc --emit-splat\n"
         "  psd disc inspect game.cue --verify-ecc\n"
         "  psd disc build extracted/disc.json -o rebuilt\n"
-        "  psd disc verify game.cue rebuilt.cue");
+        "  psd disc verify game.cue rebuilt.cue\n"
+        "  psd exe disasm SLUS_003.39 -o asm");
 
     auto* disc = app.add_subcommand("disc", "Read, extract, rebuild, or verify a disc image");
     disc->alias("rom");
@@ -212,6 +214,12 @@ int main(int argc, char** argv) {
     verify->add_option("original", original, "Original disc image")->required();
     verify->add_option("rebuilt", rebuilt, "Rebuilt disc image")->required();
     verify->add_option("--max-diffs", max_diffs, "Maximum differing sectors to describe")->default_val(10);
+
+    auto* exe = app.add_subcommand("exe", "Disassemble a PS-X EXE");
+    exe->require_subcommand(1);
+    auto* disasm = exe->add_subcommand("disasm", "Write MIPS assembly that rebuilds the executable");
+    disasm->add_option("input", input, "PS-X EXE file")->required();
+    disasm->add_option("-o,--output", output, "Directory for the assembly")->required();
 
     try {
 #ifdef _WIN32
@@ -287,6 +295,27 @@ int main(int argc, char** argv) {
                            diff.byte_offset, diff.expected, diff.actual);
             }
             return value.match ? 0 : 1;
+        }
+        if (disasm->parsed()) {
+            const auto bytes = psd::read_binary_file(psd::path_from_utf8(input));
+            if (!bytes) {
+                fmt::print(stderr, "{}\n", bytes.message());
+                return 1;
+            }
+            const auto layout = psd::write_psx_disassembly(psd::path_from_utf8(output), bytes.value());
+            if (!layout) {
+                fmt::print(stderr, "{}\n", layout.message());
+                return 1;
+            }
+            const auto& value = layout.value();
+            fmt::print("load {:08X}\nentry {:08X}\n", value.load_addr, value.entry);
+            if (value.found_text) {
+                fmt::print("text {:X}-{:X}\n", value.text_begin, value.text_end);
+            } else {
+                fmt::print("text none\n");
+            }
+            fmt::print("gp {:08X}\nwrote {}\n", value.gp, output);
+            return 0;
         }
     } catch (const std::exception& exception) {
         fmt::print(stderr, "{}\n", exception.what());
