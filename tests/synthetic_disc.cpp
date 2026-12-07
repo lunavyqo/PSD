@@ -264,10 +264,10 @@ Result<SyntheticDisc> write_synthetic_disc(const std::filesystem::path& director
     PSD_TRY_ASSIGN(root_dotdot, directory_record(lba_root, 2048, 0x02, dotdot, 0x8D55, 0));
     PSD_TRY(add_record(root, root_dot));
     PSD_TRY(add_record(root, root_dotdot));
-    const auto add_file = [&](std::vector<std::uint8_t>& directory, std::uint32_t lba, std::uint32_t length,
+    const auto add_file = [&](std::vector<std::uint8_t>& records, std::uint32_t lba, std::uint32_t length,
                               std::string_view name, std::uint16_t attributes, std::uint8_t file_number) -> Result<void> {
         PSD_TRY_ASSIGN(record, directory_record(lba, length, 0, identifier(name), attributes, file_number));
-        return add_record(directory, std::move(record));
+        return add_record(records, std::move(record));
     };
     PSD_TRY(add_file(root, cnf_lba, static_cast<std::uint32_t>(disc.cnf_text.size()), "SYSTEM.CNF;1", 0x0D55, 0));
     PSD_TRY(add_file(root, disc.exe_lba, disc.exe_size, "SLUS_009.99;1", 0x0D55, 0));
