@@ -12,3 +12,9 @@ A release contains these files:
 - `psd-linux-arm64`
 - `psd-macos-x64`
 - `psd-macos-arm64`
+
+`psd exe check` assembles the disassembly and compares those bytes to the executable. psd does not include the assembler.
+
+Install the Debian or Ubuntu package `binutils-mipsel-linux-gnu`. It provides `mipsel-linux-gnu-as`, `mipsel-linux-gnu-ld`, and `mipsel-linux-gnu-objcopy`.
+
+Set `MIPSEL_PREFIX` to the `usr` directory from that package. On Linux that directory is `/usr`. On Windows, psd runs these Linux programs through WSL. If `MIPSEL_PREFIX` is not set, it looks in `%TEMP%\mipsel-tools\usr`.

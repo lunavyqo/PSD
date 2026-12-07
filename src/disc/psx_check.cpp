@@ -86,7 +86,7 @@ Result<Assembler> find_assembler() {
     const auto as = prefix / "bin" / "mipsel-linux-gnu-as";
     std::error_code error;
     if (prefix.empty() || !std::filesystem::is_regular_file(as, error)) {
-        return Error{"mipsel-linux-gnu-as was not found. Set MIPSEL_PREFIX to the extracted usr directory."};
+        return Error{"mipsel-linux-gnu-as was not found. Install the Debian or Ubuntu package binutils-mipsel-linux-gnu and set MIPSEL_PREFIX to its usr directory."};
     }
     Assembler tools;
     tools.prefix = prefix;
