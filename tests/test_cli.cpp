@@ -233,8 +233,10 @@ TEST_CASE("psd exe disasm writes assembly for a PS-X EXE") {
     }
     CHECK(result.output.find("text none") != std::string::npos);
     CHECK(result.output.find("functions 0") != std::string::npos);
+    CHECK(result.output.find("data 0") != std::string::npos);
     CHECK(std::filesystem::exists(dir / "asm" / "text.s"));
     CHECK(std::filesystem::exists(dir / "asm" / "functions.txt"));
+    CHECK(std::filesystem::exists(dir / "asm" / "data.txt"));
     CHECK(std::filesystem::exists(dir / "asm" / "executable.ld"));
 
     const auto other_path = dir / "OTHER.EXE";

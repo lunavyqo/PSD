@@ -328,7 +328,8 @@ int main(int argc, char** argv) {
                 } else {
                     fmt::print("text none\n");
                 }
-                fmt::print("gp {:08X}\nfunctions {}\nwrote {}\n", value.gp, value.function_count, psd::path_to_utf8(destination));
+                fmt::print("gp {:08X}\nfunctions {}\ndata {}\nwrote {}\n", value.gp, value.function_count, value.data_count,
+                           psd::path_to_utf8(destination));
             }
             return 0;
         }

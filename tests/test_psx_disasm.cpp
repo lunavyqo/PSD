@@ -309,6 +309,55 @@ TEST_CASE("code after a data word starts a new function") {
     CHECK(functions.value()[1].size == 0x0C);
 }
 
+TEST_CASE("bytes outside a function are named data") {
+    std::vector<std::uint8_t> bytes(0x800, 0);
+    const char magic[] = {'P', 'S', '-', 'X', ' ', 'E', 'X', 'E'};
+    std::memcpy(bytes.data(), magic, sizeof(magic));
+    const auto load = 0x80010000U;
+    for (int index = 0; index < 40; ++index) {
+        append_u32(bytes, index % 2 == 0 ? 0x3C020000U : 0x34420000U);
+    }
+    const auto address_of = [&](std::size_t file_offset) {
+        return load + static_cast<std::uint32_t>(file_offset - 0x800U);
+    };
+    const auto entry = bytes.size();
+    const auto literal = entry + 5U * 4U;
+    append_u32(bytes, 0x3C048001U);
+    append_u32(bytes, 0x24840000U | (address_of(literal) & 0xFFFFU));
+    append_u32(bytes, 0x03E00008U);
+    append_u32(bytes, 0);
+    append_u32(bytes, 0xFFFFFFFFU);
+    const char text[] = {'P', 'A', 'T', 'H', '\0', '\0', '\0', '\0'};
+    bytes.insert(bytes.end(), text, text + sizeof(text));
+    store_u32(bytes, 0x10, address_of(entry));
+    store_u32(bytes, 0x18, load);
+    store_u32(bytes, 0x1C, static_cast<std::uint32_t>(bytes.size() - 0x800U));
+
+    const auto functions = psd::find_psx_functions(bytes);
+    REQUIRE(functions.ok());
+    const auto data = psd::find_psx_data(bytes, functions.value());
+    REQUIRE(data.ok());
+    const auto string = std::find_if(data.value().begin(), data.value().end(), [&](const psd::PsxData& symbol) {
+        return symbol.address == address_of(literal);
+    });
+    REQUIRE(string != data.value().end());
+    CHECK(string->name == "str_800100B4");
+    CHECK(string->size == 8);
+    std::uint32_t covered = 0;
+    for (const auto& function : functions.value()) {
+        covered += function.size;
+        for (const auto& symbol : data.value()) {
+            const auto function_end = function.address + function.size;
+            const auto symbol_end = symbol.address + symbol.size;
+            CHECK((symbol_end <= function.address || symbol.address >= function_end));
+        }
+    }
+    for (const auto& symbol : data.value()) {
+        covered += symbol.size;
+    }
+    CHECK(covered == static_cast<std::uint32_t>(bytes.size() - 0x800U));
+}
+
 TEST_CASE("ps-x disassembly assembles back to the executable") {
     const auto exe = executable_with_code();
     const auto directory = std::filesystem::temp_directory_path() / "psd-gas-synthetic";

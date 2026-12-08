@@ -17,10 +17,17 @@ struct PsxCodeLayout {
     std::uint32_t text_end = 0;
     std::uint32_t gp = 0;
     std::uint32_t function_count = 0;
+    std::uint32_t data_count = 0;
     bool found_text = false;
 };
 
 struct PsxFunction {
+    std::uint32_t address = 0;
+    std::uint32_t size = 0;
+    std::string name;
+};
+
+struct PsxData {
     std::uint32_t address = 0;
     std::uint32_t size = 0;
     std::string name;
@@ -43,9 +50,15 @@ struct PsxFunction {
 // word loaded from one. The name is entry_XXXXXXXX or func_XXXXXXXX.
 [[nodiscard]] Result<std::vector<PsxFunction>> find_psx_functions(std::span<const std::uint8_t> exe);
 
-// Write header.s, rodata.s, text.s, data.s, executable.ld, and functions.txt.
-// Assembling the assembly with a little-endian MIPS assembler reproduces the
-// executable bytes. functions.txt lists each function as address, size, name.
+// The load image outside those functions. A C string is str_XXXXXXXX. Any other
+// run is data_XXXXXXXX. The run ends at the next string, pointer table, address
+// the code materializes, function, or text boundary.
+[[nodiscard]] Result<std::vector<PsxData>> find_psx_data(std::span<const std::uint8_t> exe,
+                                                        std::span<const PsxFunction> functions);
+
+// Write header.s, rodata.s, text.s, data.s, executable.ld, functions.txt, and
+// data.txt. Assembling the assembly with a little-endian MIPS assembler
+// reproduces the executable bytes. Each list line is address, size, name.
 [[nodiscard]] Result<PsxCodeLayout> write_psx_disassembly(const std::filesystem::path& directory,
                                                          std::span<const std::uint8_t> exe);
 
