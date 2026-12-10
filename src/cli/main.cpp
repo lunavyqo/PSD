@@ -1,4 +1,5 @@
 #include "psd/builder.hpp"
+#include "psd/delink.hpp"
 #include "psd/extractor.hpp"
 #include "psd/psx_check.hpp"
 #include "psd/psx_disasm.hpp"
@@ -8,6 +9,7 @@
 #include <CLI/CLI.hpp>
 #include <fmt/core.h>
 
+#include <cstdint>
 #include <exception>
 #include <string>
 #include <string_view>
@@ -140,6 +142,42 @@ void print_summary_json(const psd::DiscSummary& summary) {
         summary.raw_files, summary.ecc_failures);
 }
 
+psd::Result<std::uint32_t> parse_cli_u32(std::string_view text) {
+    if (text.empty()) {
+        return psd::Error{"expected a number"};
+    }
+    int base = 10;
+    if (text.size() > 2U && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        base = 16;
+        text.remove_prefix(2);
+    }
+    if (text.empty()) {
+        return psd::Error{"expected a number"};
+    }
+    std::uint64_t value = 0;
+    for (const char character : text) {
+        int digit = -1;
+        if (character >= '0' && character <= '9') {
+            digit = character - '0';
+        } else if (character >= 'a' && character <= 'f') {
+            digit = character - 'a' + 10;
+        } else if (character >= 'A' && character <= 'F') {
+            digit = character - 'A' + 10;
+        }
+        if (digit < 0 || digit >= base) {
+            return psd::Error{"'" + std::string(text) + "' is not a number"};
+        }
+        if (value > (static_cast<std::uint64_t>(-1) - static_cast<std::uint32_t>(digit)) / static_cast<std::uint32_t>(base)) {
+            return psd::Error{"'" + std::string(text) + "' overflows"};
+        }
+        value = value * static_cast<std::uint32_t>(base) + static_cast<std::uint32_t>(digit);
+    }
+    if (value > 0xFFFFFFFFULL) {
+        return psd::Error{"'" + std::string(text) + "' overflows 32 bits"};
+    }
+    return static_cast<std::uint32_t>(value);
+}
+
 }  // namespace
 
 #ifdef _WIN32
@@ -177,7 +215,8 @@ int main(int argc, char** argv) {
         "  psd disc build extracted/disc.json -o rebuilt\n"
         "  psd disc verify game.cue rebuilt.cue\n"
         "  psd exe disasm SLUS_003.39 -o asm\n"
-        "  psd exe check -a asm SLUS_003.39");
+        "  psd exe check -a asm SLUS_003.39\n"
+        "  psd exe delink SLUS_003.39 -o build/delinks --delinks delinks.txt --symbols symbols.txt --relocs relocs.txt");
 
     auto* disc = app.add_subcommand("disc", "Read, extract, rebuild, or verify a disc image");
     disc->alias("rom");
@@ -219,7 +258,7 @@ int main(int argc, char** argv) {
     verify->add_option("rebuilt", rebuilt, "Rebuilt disc image")->required();
     verify->add_option("--max-diffs", max_diffs, "Maximum differing sectors to describe")->default_val(10);
 
-    auto* exe = app.add_subcommand("exe", "Disassemble or check a PS-X EXE");
+    auto* exe = app.add_subcommand("exe", "Disassemble, check, or delink a PS-X EXE");
     exe->require_subcommand(1);
     auto* disasm = exe->add_subcommand("disasm", "Write MIPS assembly that rebuilds the executable");
     disasm->add_option("inputs", exe_inputs, "PS-X EXE files")->required()->expected(-1);
@@ -227,6 +266,25 @@ int main(int argc, char** argv) {
     auto* check = exe->add_subcommand("check", "Assemble the disassembly and compare it to the executable");
     check->add_option("inputs", exe_inputs, "PS-X EXE files")->required()->expected(-1);
     check->add_option("-a,--asm", asm_root, "Directory of the disassembly")->required();
+
+    std::string delink_config;
+    std::string delinks_path;
+    std::string symbols_path;
+    std::string relocs_path;
+    std::string module_name;
+    std::string base_text;
+    std::string gp_text;
+    std::string delink_exe;
+    auto* delink_cmd = exe->add_subcommand("delink", "Split a PS-X EXE into relocatable ELF objects");
+    delink_cmd->add_option("-c,--config", delink_config, "JSON file naming the modules");
+    delink_cmd->add_option("-o,--output", output, "Directory for the ELF objects");
+    delink_cmd->add_option("--delinks", delinks_path, "delinks.txt for one executable");
+    delink_cmd->add_option("--symbols", symbols_path, "symbols.txt for one executable");
+    delink_cmd->add_option("--relocs", relocs_path, "relocs.txt for one executable");
+    delink_cmd->add_option("--name", module_name, "Module name for one executable");
+    delink_cmd->add_option("--base", base_text, "Load address for a raw image");
+    delink_cmd->add_option("--gp", gp_text, "gp value for a raw image");
+    delink_cmd->add_option("executable", delink_exe, "PS-X EXE, or a raw image with --base");
 
     try {
 #ifdef _WIN32
@@ -361,6 +419,79 @@ int main(int argc, char** argv) {
                 fmt::print("match {} {}\n", name, bytes.value().size());
             }
             return matched ? 0 : 1;
+        }
+        if (delink_cmd->parsed()) {
+            const bool direct = !delink_exe.empty() || !delinks_path.empty() || !symbols_path.empty() || !relocs_path.empty() ||
+                                !module_name.empty() || !base_text.empty() || !gp_text.empty();
+            psd::DelinkOptions options;
+            if (!delink_config.empty()) {
+                if (direct) {
+                    fmt::print(stderr, "exe delink accepts either -c or the executable and text files, not both\n");
+                    return 2;
+                }
+                const auto loaded = psd::load_delink_config(psd::path_from_utf8(delink_config));
+                if (!loaded) {
+                    fmt::print(stderr, "{}\n", loaded.message());
+                    return 1;
+                }
+                options = loaded.value();
+                if (!output.empty()) {
+                    options.output = psd::path_from_utf8(output);
+                }
+                if (options.output.empty()) {
+                    fmt::print(stderr, "exe delink needs -o or an output directory in the config\n");
+                    return 2;
+                }
+            } else {
+                if (delink_exe.empty() || output.empty() || delinks_path.empty() || symbols_path.empty() || relocs_path.empty()) {
+                    fmt::print(stderr, "exe delink needs an executable, -o, --delinks, --symbols, and --relocs\n");
+                    return 2;
+                }
+                psd::DelinkModuleSpec spec;
+                spec.name = module_name.empty() ? "main" : module_name;
+                spec.binary = psd::path_from_utf8(delink_exe);
+                spec.delinks = psd::path_from_utf8(delinks_path);
+                spec.symbols = psd::path_from_utf8(symbols_path);
+                spec.relocs = psd::path_from_utf8(relocs_path);
+                if (!base_text.empty()) {
+                    const auto parsed = parse_cli_u32(base_text);
+                    if (!parsed) {
+                        fmt::print(stderr, "--base {}\n", parsed.message());
+                        return 2;
+                    }
+                    spec.base = parsed.value();
+                }
+                if (!gp_text.empty()) {
+                    const auto parsed = parse_cli_u32(gp_text);
+                    if (!parsed) {
+                        fmt::print(stderr, "--gp {}\n", parsed.message());
+                        return 2;
+                    }
+                    spec.gp = parsed.value();
+                }
+                options.output = psd::path_from_utf8(output);
+                options.modules.push_back(std::move(spec));
+            }
+            const auto report = psd::delink(options);
+            if (!report) {
+                fmt::print(stderr, "{}\n", report.message());
+                return 1;
+            }
+            std::size_t index = 0;
+            const auto& objects = report.value().objects;
+            while (index < objects.size()) {
+                const auto& name = objects[index].module;
+                std::size_t count = 0;
+                while (index + count < objects.size() && objects[index + count].module == name) {
+                    ++count;
+                }
+                fmt::print("{}: {} object(s)\n", name, count);
+                index += count;
+            }
+            for (const auto& object : objects) {
+                fmt::print("wrote {}\n", psd::path_to_utf8(object.path));
+            }
+            return 0;
         }
     } catch (const std::exception& exception) {
         fmt::print(stderr, "{}\n", exception.what());

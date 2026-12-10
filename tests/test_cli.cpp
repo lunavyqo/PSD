@@ -214,6 +214,7 @@ TEST_CASE("psd cli extracts, inspects, rebuilds, and verifies") {
     CHECK(help.code == 0);
     CHECK(help.output.find("exe disasm") != std::string::npos);
     CHECK(help.output.find("exe check") != std::string::npos);
+    CHECK(help.output.find("exe delink") != std::string::npos);
     const auto usage = run_psd({L"disc"});
     CHECK(usage.code == 2);
 }
@@ -357,4 +358,98 @@ TEST_CASE("json inspection escapes controls and invalid bytes") {
             CHECK(inspected.output.find(escaped) != std::string::npos);
         }
     }
+}
+
+TEST_CASE("psd exe delink writes one object and rejects a mixed command") {
+    const auto dir = psd::test::make_temp_dir("cli-delink");
+    std::vector<std::uint8_t> exe(0x800, 0);
+    const char magic[] = {'P', 'S', '-', 'X', ' ', 'E', 'X', 'E'};
+    std::memcpy(exe.data(), magic, sizeof(magic));
+    exe[0x10] = 0x00;
+    exe[0x11] = 0x00;
+    exe[0x12] = 0x01;
+    exe[0x13] = 0x80;
+    exe[0x18] = 0x00;
+    exe[0x19] = 0x00;
+    exe[0x1A] = 0x01;
+    exe[0x1B] = 0x80;
+    exe[0x1C] = 4;
+    exe.push_back(0);
+    exe.push_back(0);
+    exe.push_back(0);
+    exe.push_back(0);
+    const auto exe_path = dir / "MAIN.EXE";
+    psd::test::must(psd::write_binary_file(exe_path, exe));
+    const auto delinks = dir / "delinks.txt";
+    const auto symbols = dir / "symbols.txt";
+    const auto relocs = dir / "relocs.txt";
+    const std::string delinks_text = ".text start:0x80010000 end:0x80010004 kind:code align:4\nsrc/nop.cpp:\n.text start:0x80010000 end:0x80010004\n";
+    psd::test::must(psd::write_binary_file(
+        delinks, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(delinks_text.data()), delinks_text.size())));
+    psd::test::must(psd::write_binary_file(symbols, std::span<const std::uint8_t>{}));
+    psd::test::must(psd::write_binary_file(relocs, std::span<const std::uint8_t>{}));
+
+    const auto result = run_psd({L"exe", L"delink", exe_path.wstring(), L"-o", (dir / "out").wstring(), L"--delinks", delinks.wstring(),
+                                 L"--symbols", symbols.wstring(), L"--relocs", relocs.wstring()});
+    if (result.code != 0) {
+        throw std::runtime_error(result.output);
+    }
+    CHECK(result.output.find("main: 1 object(s)") != std::string::npos);
+    CHECK(std::filesystem::exists(dir / "out" / "src" / "nop.o"));
+
+    const auto mixed = run_psd({L"exe", L"delink", L"-c", (dir / "missing.json").wstring(), L"--name", L"main"});
+    CHECK(mixed.code == 2);
+    const auto bare = run_psd({L"exe", L"delink"});
+    CHECK(bare.code == 2);
+}
+
+TEST_CASE("psd exe delink accepts a raw image and a config output override") {
+    const auto dir = psd::test::make_temp_dir("cli-delink-raw");
+    const std::uint32_t word = 0x8F820000U;
+    std::vector<std::uint8_t> raw(4, 0);
+    raw[0] = static_cast<std::uint8_t>(word & 0xFFU);
+    raw[1] = static_cast<std::uint8_t>((word >> 8U) & 0xFFU);
+    raw[2] = static_cast<std::uint8_t>((word >> 16U) & 0xFFU);
+    raw[3] = static_cast<std::uint8_t>((word >> 24U) & 0xFFU);
+    const auto raw_path = dir / "ovl.bin";
+    psd::test::must(psd::write_binary_file(raw_path, raw));
+    const std::string delinks = ".text start:0x80010000 end:0x80010004 kind:code align:4\nsrc/ovl.cpp:\n.text start:0x80010000 end:0x80010004\n";
+    const std::string symbols = "slot kind:data(word) addr:0x80010000\n";
+    const std::string relocs = "from:0x80010000 kind:gprel to:0x80010000 module:ovl\n";
+    const auto delinks_path = dir / "delinks.txt";
+    const auto symbols_path = dir / "symbols.txt";
+    const auto relocs_path = dir / "relocs.txt";
+    psd::test::must(psd::write_binary_file(
+        delinks_path, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(delinks.data()), delinks.size())));
+    psd::test::must(psd::write_binary_file(
+        symbols_path, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(symbols.data()), symbols.size())));
+    psd::test::must(psd::write_binary_file(
+        relocs_path, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(relocs.data()), relocs.size())));
+
+    const auto result = run_psd({L"exe", L"delink", raw_path.wstring(), L"-o", (dir / "out").wstring(), L"--name", L"ovl", L"--base",
+                                 L"0x80010000", L"--gp", L"0x80010000", L"--delinks", delinks_path.wstring(), L"--symbols",
+                                 symbols_path.wstring(), L"--relocs", relocs_path.wstring()});
+    if (result.code != 0) {
+        throw std::runtime_error(result.output);
+    }
+    CHECK(result.output.find("ovl: 1 object(s)") != std::string::npos);
+    CHECK(std::filesystem::exists(dir / "out" / "src" / "ovl.o"));
+
+    const auto bad_base = run_psd({L"exe", L"delink", raw_path.wstring(), L"-o", (dir / "out").wstring(), L"--base", L"zz",
+                                   L"--delinks", delinks_path.wstring(), L"--symbols", symbols_path.wstring(), L"--relocs",
+                                   relocs_path.wstring()});
+    CHECK(bad_base.code == 2);
+
+    const std::string config = std::string("{\"output\":\"inside\",\"modules\":[{\"name\":\"main\",\"object\":\"") +
+                               raw_path.generic_string() +
+                               "\",\"base\":\"0x80010000\",\"delinks\":\"delinks.txt\",\"symbols\":\"symbols.txt\",\"relocs\":\"empty.txt\"}]}";
+    psd::test::must(psd::write_binary_file(dir / "empty.txt", std::span<const std::uint8_t>{}));
+    psd::test::must(psd::write_binary_file(
+        dir / "config.json", std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(config.data()), config.size())));
+    const auto overridden = run_psd({L"exe", L"delink", L"-c", (dir / "config.json").wstring(), L"-o", (dir / "override").wstring()});
+    if (overridden.code != 0) {
+        throw std::runtime_error(overridden.output);
+    }
+    CHECK(std::filesystem::exists(dir / "override" / "src" / "ovl.o"));
+    CHECK_FALSE(std::filesystem::exists(dir / "inside" / "src" / "ovl.o"));
 }
