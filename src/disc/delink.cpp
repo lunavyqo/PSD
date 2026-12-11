@@ -1,5 +1,6 @@
 #include "psd/delink.hpp"
 
+#include "psd/psx_check.hpp"
 #include "psd/psx_exe.hpp"
 #include "psd/util.hpp"
 
@@ -7,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -15,20 +17,28 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace psd {
 namespace {
 
-constexpr std::uint32_t kElfFlags = 0x1001U;
 constexpr std::uint8_t kStbLocal = 0;
 constexpr std::uint8_t kStbGlobal = 1;
 constexpr std::uint8_t kStbWeak = 2;
 constexpr std::uint8_t kSttNotype = 0;
 constexpr std::uint8_t kSttObject = 1;
 constexpr std::uint8_t kSttFunc = 2;
-constexpr std::uint8_t kSttSection = 3;
+// ASPSX splits a section into chunks of this size. A relocation offset is
+// relative to the chunk recorded just before it.
+constexpr std::uint32_t kPsyqChunkSize = 0x7E00U;
 constexpr std::uint32_t kRMips32 = 2;
 constexpr std::uint32_t kRMips26 = 4;
 constexpr std::uint32_t kRMipsHi16 = 5;
@@ -112,6 +122,7 @@ struct ElfReloc {
     std::uint32_t offset = 0;
     std::uint32_t symbol = 0;
     std::uint32_t type = 0;
+    std::int64_t addend = 0;
 };
 
 struct ElfSection {
@@ -1160,9 +1171,11 @@ bool is_branch_opcode(std::uint32_t word) {
     return opcode == 0x11U && ((word >> 21U) & 0x1FU) == 8U;
 }
 
-// MIPS REL keeps the addend in the instruction. A jump stores it in the target
-// field. A branch stores (addend - 4) / 4, so addend 0 is the field -1. hi and
-// lo store the usual %hi/%lo split of the addend. The linker adds the symbol.
+// The instruction bytes keep the addend where a reader can see it. PSYLINK
+// replaces the field from the relocation record, so that record carries the
+// addend as well. A jump stores it in the target field. A branch stores
+// (addend - 4) / 4, so addend 0 is the field -1. hi and lo store the usual
+// %hi/%lo split of the addend.
 Result<void> patch_relocation(std::vector<std::uint8_t>& bytes, std::size_t offset, const Relocation& reloc,
                               std::uint32_t absolute, const LoadImage& image, const std::filesystem::path& relocs_path) {
     const auto where = loc(relocs_path, reloc.line);
@@ -1349,7 +1362,40 @@ std::string object_relative(const DelinkFile& file) {
             name.resize(dot);
         }
     }
-    name += ".o";
+    name += ".obj";
+    return name;
+}
+
+std::string psyq_section_name(std::string_view name) {
+    if (name == ".rodata") {
+        return ".rdata";
+    }
+    return std::string(name);
+}
+
+std::string psyq_dollar(std::uint32_t value) { return fmt::format("${:08X}", value); }
+
+// Locals are published so a relocation in this file can name them. The file
+// name keeps two objects from defining the same local.
+std::string psyq_local_name(std::string_view file, std::string_view symbol) {
+    std::string name;
+    name.reserve(file.size() + symbol.size() + 1U);
+    for (const char character : file) {
+        if (character == '/' || character == '\\') {
+            name.push_back('.');
+            continue;
+        }
+        const auto ascii = static_cast<unsigned char>(character);
+        const bool digit = ascii >= '0' && ascii <= '9';
+        const bool letter = (ascii >= 'A' && ascii <= 'Z') || (ascii >= 'a' && ascii <= 'z');
+        if (digit || letter || character == '_' || character == '.') {
+            name.push_back(character);
+        } else {
+            name.push_back('_');
+        }
+    }
+    name.push_back('.');
+    name.append(symbol);
     return name;
 }
 
@@ -1385,224 +1431,241 @@ void append_u32(std::vector<std::uint8_t>& out, std::uint32_t value) {
     out.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
 }
 
-void patch_u16(std::vector<std::uint8_t>& out, std::size_t offset, std::uint16_t value) {
-    out[offset] = static_cast<std::uint8_t>(value & 0xFFU);
-    out[offset + 1U] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
-}
-
-void patch_u32(std::vector<std::uint8_t>& out, std::size_t offset, std::uint32_t value) {
-    out[offset] = static_cast<std::uint8_t>(value & 0xFFU);
-    out[offset + 1U] = static_cast<std::uint8_t>((value >> 8U) & 0xFFU);
-    out[offset + 2U] = static_cast<std::uint8_t>((value >> 16U) & 0xFFU);
-    out[offset + 3U] = static_cast<std::uint8_t>((value >> 24U) & 0xFFU);
-}
-
-std::uint32_t add_name(std::vector<std::uint8_t>& table, std::string_view name) {
-    const auto offset = static_cast<std::uint32_t>(table.size());
-    table.insert(table.end(), name.begin(), name.end());
-    table.push_back(0);
-    return offset;
-}
-
-std::size_t align_up(std::size_t value, std::size_t alignment) {
-    if (alignment <= 1U) {
-        return value;
+Result<void> append_psyq_addend(std::vector<std::uint8_t>& out, std::int64_t addend) {
+    if (addend == 0) {
+        return {};
     }
-    const auto mask = alignment - 1U;
-    return (value + mask) & ~mask;
+    const bool negative = addend < 0;
+    std::uint64_t magnitude = 0;
+    if (negative) {
+        magnitude = static_cast<std::uint64_t>(-(addend + 1)) + 1ULL;
+    } else {
+        magnitude = static_cast<std::uint64_t>(addend);
+    }
+    if (magnitude > 0xFFFFFFFFULL) {
+        return Error{"relocation addend does not fit in a PSYQ object"};
+    }
+    out.push_back(negative ? 0x2E : 0x2C);
+    out.push_back(0x00);
+    append_u32(out, static_cast<std::uint32_t>(magnitude));
+    return {};
 }
 
-Result<std::vector<std::uint8_t>> build_elf(const std::vector<ElfSection>& sections, const std::vector<ElfSymbol>& symbols,
-                                           std::size_t local_symbols) {
-    if (local_symbols > symbols.size()) {
-        return Error{"internal delink error: local symbol count is out of range"};
+Result<void> append_psyq_reloc(std::vector<std::uint8_t>& out, const ElfReloc& reloc, std::uint32_t chunk_offset,
+                               std::uint32_t symbol_index, std::optional<std::uint32_t> gp) {
+    if (chunk_offset > 0xFFFFU || symbol_index > 0xFFFFU) {
+        return Error{"relocation does not fit in a PSYQ object"};
     }
-    const auto content_count = sections.size();
-    const auto first_user = 1U + content_count;
-    std::vector<std::uint16_t> content_index(content_count);
-    std::uint16_t next = 1;
-    for (std::size_t index = 0; index < content_count; ++index) {
-        content_index[index] = next;
-        ++next;
-        if (!sections[index].relocs.empty()) {
-            ++next;
+    std::uint8_t type = 0;
+    bool branch = false;
+    bool gprel = false;
+    switch (reloc.type) {
+    case kRMips26:
+        type = 0x4A;
+        break;
+    case kRMipsHi16:
+        type = 0x52;
+        break;
+    case kRMipsLo16:
+        type = 0x54;
+        break;
+    case kRMips32:
+        type = 0x10;
+        break;
+    case kRMipsPc16:
+        type = 0x1E;
+        branch = true;
+        break;
+    case kRMipsGprel16:
+        type = 0x1E;
+        gprel = true;
+        break;
+    default:
+        return Error{"internal delink error: relocation type is not a PSYQ relocation"};
+    }
+    out.push_back(0x0A);
+    out.push_back(type);
+    append_u16(out, static_cast<std::uint16_t>(chunk_offset));
+    if (branch) {
+        if (reloc.offset > 0xFFFFFFFB) {
+            return Error{"branch relocation is too close to the end of its section"};
+        }
+        // Low 16 of (symbol + addend - (section address + offset + 4)) / 4.
+        out.push_back(0x32);
+        out.push_back(0x00);
+        append_u32(out, 4U);
+        out.push_back(0x2E);
+        out.push_back(0x2C);
+        out.push_back(0x04);
+        out.push_back(0x02);
+        out.push_back(0x00);
+        out.push_back(0x00);
+        append_u32(out, reloc.offset + 4U);
+    } else if (gprel) {
+        if (!gp.has_value()) {
+            return Error{"internal delink error: gprel relocation has no gp"};
+        }
+        out.push_back(0x2E);
+        out.push_back(0x00);
+        append_u32(out, gp.value());
+    }
+    const auto addend = append_psyq_addend(out, reloc.addend);
+    if (!addend) {
+        return addend.error();
+    }
+    out.push_back(0x02);
+    append_u16(out, static_cast<std::uint16_t>(symbol_index));
+    return {};
+}
+
+Result<void> append_psyq_name(std::vector<std::uint8_t>& out, std::string_view name) {
+    if (name.size() > 255U) {
+        return Error{"symbol " + std::string(name) + " is too long for a PSYQ object"};
+    }
+    out.push_back(static_cast<std::uint8_t>(name.size()));
+    out.insert(out.end(), name.begin(), name.end());
+    return {};
+}
+
+Result<std::vector<std::uint8_t>> build_psyq(const std::vector<ElfSection>& sections, const std::vector<ElfSymbol>& symbols,
+                                             std::optional<std::uint32_t> gp, std::string_view file_name) {
+    struct NamedId {
+        std::string name;
+        int id = 0;
+    };
+    std::vector<NamedId> dictionary = {{".rdata", 1}, {".text", 2}, {".data", 3}, {".sdata", 4},
+                                       {".sbss", 5},  {".bss", 6},  {".ctors", 7}, {".dtors", 8}};
+    std::map<std::string, int> ids;
+    for (const auto& entry : dictionary) {
+        ids.emplace(entry.name, entry.id);
+    }
+    std::vector<int> section_ids(sections.size(), 0);
+    int next_id = 9;
+    for (std::size_t index = 0; index < sections.size(); ++index) {
+        const auto name = psyq_section_name(sections[index].name);
+        const auto found = ids.find(name);
+        if (found == ids.end()) {
+            if (next_id > 255) {
+                return Error{"too many sections to encode a PSYQ object"};
+            }
+            ids.emplace(name, next_id);
+            dictionary.push_back(NamedId{name, next_id});
+            section_ids[index] = next_id;
+            ++next_id;
+        } else {
+            section_ids[index] = found->second;
         }
     }
-    const auto symtab_index = next;
-    ++next;
-    const auto strtab_index = next;
-    ++next;
-    const auto shstrtab_index = next;
-    ++next;
-    const auto section_count = static_cast<std::size_t>(next);
-
-    std::vector<std::uint8_t> strtab{0};
-    std::vector<std::uint8_t> symtab;
-    append_u32(symtab, 0);
-    append_u32(symtab, 0);
-    append_u32(symtab, 0);
-    symtab.push_back(0);
-    symtab.push_back(0);
-    append_u16(symtab, 0);
-    for (std::size_t index = 0; index < content_count; ++index) {
-        const auto name = add_name(strtab, sections[index].name);
-        append_u32(symtab, name);
-        append_u32(symtab, 0);
-        append_u32(symtab, 0);
-        symtab.push_back(static_cast<std::uint8_t>((kStbLocal << 4U) | kSttSection));
-        symtab.push_back(0);
-        append_u16(symtab, content_index[index]);
+    const auto first_symbol = static_cast<std::uint32_t>(dictionary.size()) + 1U;
+    if (symbols.size() > 0x10000U ||
+        (!symbols.empty() && first_symbol > 0x10000U - static_cast<std::uint32_t>(symbols.size()))) {
+        return Error{"too many symbols to encode a PSYQ object"};
     }
-    for (const auto& symbol : symbols) {
-        if (symbol.section >= static_cast<int>(content_count)) {
+
+    std::vector<std::uint8_t> out;
+    out.push_back('L');
+    out.push_back('N');
+    out.push_back('K');
+    out.push_back(0x02);
+    out.push_back(0x2E);
+    out.push_back(0x07);
+    for (const auto& entry : dictionary) {
+        if (entry.name.size() > 255U) {
+            return Error{"section " + entry.name + " is too long for a PSYQ object"};
+        }
+        out.push_back(0x10);
+        append_u32(out, static_cast<std::uint32_t>(entry.id));
+        out.push_back(0x08);
+        out.push_back(static_cast<std::uint8_t>(entry.name.size()));
+        out.insert(out.end(), entry.name.begin(), entry.name.end());
+    }
+
+    out.push_back(0x06);
+    out.push_back(0x02);
+    out.push_back(0x00);
+    for (std::size_t index = 0; index < sections.size(); ++index) {
+        const auto& section = sections[index];
+        const auto id = section_ids[index];
+        if (id < 1 || id > 255) {
+            return Error{"internal delink error: PSYQ section id is out of range"};
+        }
+        out.push_back(0x06);
+        out.push_back(static_cast<std::uint8_t>(id));
+        out.push_back(0x00);
+        if (section.kind == SectionKind::Bss) {
+            if (!section.relocs.empty()) {
+                return Error{"internal delink error: bss has a relocation"};
+            }
+            if (section.bss_size != 0U) {
+                out.push_back(0x08);
+                append_u32(out, section.bss_size);
+            }
+            continue;
+        }
+        if (section.bytes.size() > 0xFFFFFFFFU) {
+            return Error{section.name + " is too large for a PSYQ object"};
+        }
+        const auto byte_size = static_cast<std::uint32_t>(section.bytes.size());
+        const auto chunk_count = byte_size == 0U ? 0U : (byte_size + kPsyqChunkSize - 1U) / kPsyqChunkSize;
+        std::vector<std::vector<const ElfReloc*>> grouped(chunk_count);
+        for (const auto& reloc : section.relocs) {
+            if (reloc.offset >= byte_size) {
+                return Error{"internal delink error: relocation offset is outside " + section.name};
+            }
+            grouped[reloc.offset / kPsyqChunkSize].push_back(&reloc);
+        }
+        for (std::uint32_t chunk = 0; chunk < chunk_count; ++chunk) {
+            const auto begin = chunk * kPsyqChunkSize;
+            const auto count = std::min(kPsyqChunkSize, byte_size - begin);
+            out.push_back(0x02);
+            append_u16(out, static_cast<std::uint16_t>(count));
+            const auto start = section.bytes.begin() + static_cast<std::ptrdiff_t>(begin);
+            out.insert(out.end(), start, start + static_cast<std::ptrdiff_t>(count));
+            for (const auto* reloc : grouped[chunk]) {
+                if (reloc->symbol >= symbols.size()) {
+                    return Error{"internal delink error: relocation symbol is out of range"};
+                }
+                const auto symbol_index = first_symbol + reloc->symbol;
+                const auto written = append_psyq_reloc(out, *reloc, reloc->offset - begin, symbol_index, gp);
+                if (!written) {
+                    return written.error();
+                }
+            }
+        }
+    }
+
+    out.push_back(0x06);
+    out.push_back(0x02);
+    out.push_back(0x00);
+    for (std::size_t index = 0; index < symbols.size(); ++index) {
+        const auto& symbol = symbols[index];
+        const auto symbol_index = static_cast<std::uint16_t>(first_symbol + static_cast<std::uint32_t>(index));
+        const auto published = symbol.bind == kStbLocal ? psyq_local_name(file_name, symbol.name) : symbol.name;
+        if (symbol.section < 0) {
+            out.push_back(0x0E);
+            append_u16(out, symbol_index);
+            const auto named = append_psyq_name(out, published);
+            if (!named) {
+                return named.error();
+            }
+            continue;
+        }
+        if (symbol.section >= static_cast<int>(sections.size())) {
             return Error{"internal delink error: symbol section is out of range"};
         }
-        const auto name = add_name(strtab, symbol.name);
-        std::uint16_t shndx = 0;
-        if (symbol.section >= 0) {
-            shndx = content_index[static_cast<std::size_t>(symbol.section)];
-        }
-        append_u32(symtab, name);
-        append_u32(symtab, symbol.value);
-        append_u32(symtab, symbol.size);
-        symtab.push_back(static_cast<std::uint8_t>((symbol.bind << 4U) | symbol.type));
-        symtab.push_back(0);
-        append_u16(symtab, shndx);
-    }
-
-    struct Piece {
-        std::string name;
-        std::uint32_t type = 1;
-        std::uint32_t flags = 0;
-        std::uint32_t link = 0;
-        std::uint32_t info = 0;
-        std::uint32_t align = 1;
-        std::uint32_t entsize = 0;
-        std::vector<std::uint8_t> data;
-        std::uint32_t mem_size = 0;
-        bool nobits = false;
-    };
-    std::vector<Piece> pieces;
-    pieces.reserve(section_count - 1U);
-    for (std::size_t index = 0; index < content_count; ++index) {
-        const auto& section = sections[index];
-        Piece piece;
-        piece.name = section.name;
-        piece.align = section.kind == SectionKind::Code ? 4U : 1U;
-        if (section.kind == SectionKind::Bss) {
-            piece.type = 8;
-            piece.flags = 0x3U;
-            piece.nobits = true;
-            piece.mem_size = section.bss_size;
-        } else {
-            piece.type = 1;
-            piece.data = section.bytes;
-            piece.mem_size = static_cast<std::uint32_t>(section.bytes.size());
-            if (section.kind == SectionKind::Code) {
-                piece.flags = 0x6U;
-            } else if (section.kind == SectionKind::Rodata) {
-                piece.flags = 0x2U;
-            } else {
-                piece.flags = 0x3U;
-            }
-        }
-        pieces.push_back(std::move(piece));
-        if (!section.relocs.empty()) {
-            Piece rel;
-            rel.name = ".rel" + section.name;
-            rel.type = 9;
-            rel.flags = 0x40U;
-            rel.link = symtab_index;
-            rel.info = content_index[index];
-            rel.align = 4;
-            rel.entsize = 8;
-            for (const auto& reloc : section.relocs) {
-                const auto symbol_index = first_user + reloc.symbol;
-                if (symbol_index > 0xFFFFFFU) {
-                    return Error{"too many symbols to encode a MIPS relocation"};
-                }
-                append_u32(rel.data, reloc.offset);
-                append_u32(rel.data, static_cast<std::uint32_t>((symbol_index << 8U) | reloc.type));
-            }
-            rel.mem_size = static_cast<std::uint32_t>(rel.data.size());
-            pieces.push_back(std::move(rel));
+        out.push_back(0x0C);
+        append_u16(out, symbol_index);
+        append_u16(out, static_cast<std::uint16_t>(section_ids[static_cast<std::size_t>(symbol.section)]));
+        append_u32(out, symbol.value);
+        const auto named = append_psyq_name(out, published);
+        if (!named) {
+            return named.error();
         }
     }
-    Piece sym;
-    sym.name = ".symtab";
-    sym.type = 2;
-    sym.link = strtab_index;
-    sym.info = static_cast<std::uint32_t>(first_user + local_symbols);
-    sym.align = 4;
-    sym.entsize = 16;
-    sym.data = std::move(symtab);
-    sym.mem_size = static_cast<std::uint32_t>(sym.data.size());
-    pieces.push_back(std::move(sym));
-    Piece str;
-    str.name = ".strtab";
-    str.type = 3;
-    str.data = std::move(strtab);
-    str.mem_size = static_cast<std::uint32_t>(str.data.size());
-    pieces.push_back(std::move(str));
-    Piece shstr;
-    shstr.name = ".shstrtab";
-    shstr.type = 3;
-    pieces.push_back(std::move(shstr));
-
-    std::vector<std::uint8_t> shstrtab{0};
-    std::vector<std::uint32_t> sh_names(pieces.size());
-    for (std::size_t index = 0; index < pieces.size(); ++index) {
-        sh_names[index] = add_name(shstrtab, pieces[index].name);
-    }
-    pieces.back().data = std::move(shstrtab);
-    pieces.back().mem_size = static_cast<std::uint32_t>(pieces.back().data.size());
-
-    std::vector<std::uint8_t> out(52, 0);
-    out[0] = 0x7F;
-    out[1] = 'E';
-    out[2] = 'L';
-    out[3] = 'F';
-    out[4] = 1;
-    out[5] = 1;
-    out[6] = 1;
-    std::vector<std::uint32_t> offsets(pieces.size());
-    for (std::size_t index = 0; index < pieces.size(); ++index) {
-        const auto aligned = align_up(out.size(), pieces[index].align);
-        out.resize(aligned, 0);
-        offsets[index] = static_cast<std::uint32_t>(out.size());
-        if (!pieces[index].nobits) {
-            out.insert(out.end(), pieces[index].data.begin(), pieces[index].data.end());
-        }
-    }
-    const auto shoff = align_up(out.size(), 4U);
-    out.resize(shoff, 0);
-    const auto header_bytes = section_count * 40U;
-    out.resize(shoff + header_bytes, 0);
-    for (std::size_t index = 0; index < pieces.size(); ++index) {
-        const auto at = shoff + (index + 1U) * 40U;
-        const auto& piece = pieces[index];
-        patch_u32(out, at + 0U, sh_names[index]);
-        patch_u32(out, at + 4U, piece.type);
-        patch_u32(out, at + 8U, piece.flags);
-        patch_u32(out, at + 12U, 0);
-        patch_u32(out, at + 16U, offsets[index]);
-        patch_u32(out, at + 20U, piece.mem_size);
-        patch_u32(out, at + 24U, piece.link);
-        patch_u32(out, at + 28U, piece.info);
-        patch_u32(out, at + 32U, piece.align);
-        patch_u32(out, at + 36U, piece.entsize);
-    }
-    patch_u16(out, 16, 1);
-    patch_u16(out, 18, 8);
-    patch_u32(out, 20, 1);
-    patch_u32(out, 32, static_cast<std::uint32_t>(shoff));
-    patch_u32(out, 36, kElfFlags);
-    patch_u16(out, 40, 52);
-    patch_u16(out, 46, 40);
-    patch_u16(out, 48, static_cast<std::uint16_t>(section_count));
-    patch_u16(out, 50, shstrtab_index);
+    out.push_back(0x00);
     return out;
 }
+
 
 struct Module {
     DelinkModuleSpec spec;
@@ -1689,7 +1752,6 @@ Result<PendingObject> build_object(const Module& module, const std::vector<Modul
     }
 
     std::vector<ElfSymbol> symbols = locals;
-    const auto local_count = symbols.size();
     symbols.insert(symbols.end(), globals.begin(), globals.end());
     local_choice.assign(symbols.size(), false);
     for (std::size_t index = 0; index < symbols.size(); ++index) {
@@ -1811,6 +1873,7 @@ Result<PendingObject> build_object(const Module& module, const std::vector<Modul
             ElfReloc elf_reloc;
             elf_reloc.offset = reloc.from - section.start;
             elf_reloc.symbol = symbol_index;
+            elf_reloc.addend = reloc.addend;
             switch (reloc.kind) {
             case RelocKind::Jump:
                 elf_reloc.type = kRMips26;
@@ -1859,9 +1922,13 @@ Result<PendingObject> build_object(const Module& module, const std::vector<Modul
         sections[section_index].relocs = std::move(emitted);
     }
 
-    const auto elf = build_elf(sections, symbols, local_count);
-    if (!elf) {
-        return elf.error();
+    std::optional<std::uint32_t> gp;
+    if (module.image.gp_known) {
+        gp = module.image.gp;
+    }
+    const auto object = build_psyq(sections, symbols, gp, file.name);
+    if (!object) {
+        return object.error();
     }
     const auto relative = object_relative(file);
     const auto relative_check = check_manifest_relative_path(relative);
@@ -1872,7 +1939,7 @@ Result<PendingObject> build_object(const Module& module, const std::vector<Modul
     pending.report.module = module.spec.name;
     pending.report.gap = file.gap_id.has_value();
     pending.report.path = join_relative(std::filesystem::path{}, relative);
-    pending.bytes = std::move(elf.value());
+    pending.bytes = std::move(object.value());
     return pending;
 }
 
@@ -1948,6 +2015,146 @@ std::filesystem::path resolve_path(const std::filesystem::path& base, const std:
         path = base / path;
     }
     return path;
+}
+
+std::string object_script_path(const DelinkFile& file) {
+    auto text = object_relative(file);
+    for (char& character : text) {
+        if (character == '\\') {
+            character = '/';
+        }
+    }
+    return text;
+}
+
+Result<std::string> module_linker_script(const Module& module, const std::vector<Module>& modules) {
+    std::set<std::string> defined;
+    for (const auto& symbol : module.symbols) {
+        if (!symbol.local) {
+            defined.insert(symbol.name);
+        }
+    }
+    std::map<std::string, std::uint32_t> absolutes;
+    for (const auto& reloc : module.relocs) {
+        if (reloc.module == module.spec.name) {
+            continue;
+        }
+        const Module* destination = nullptr;
+        for (const auto& candidate : modules) {
+            if (candidate.spec.name == reloc.module) {
+                destination = &candidate;
+            }
+        }
+        if (destination == nullptr) {
+            return Error{"relocation names unknown module " + reloc.module};
+        }
+        const auto* target = symbol_at(destination->symbols, destination->symbols_at, reloc.to);
+        if (target == nullptr) {
+            return Error{"no symbol at " + hex_addr(reloc.to) + " in module " + reloc.module};
+        }
+        if (defined.find(target->name) != defined.end()) {
+            continue;
+        }
+        const auto [existing, inserted] = absolutes.emplace(target->name, target->address);
+        if (!inserted && existing->second != target->address) {
+            return Error{"symbol " + target->name + " is at " + hex_addr(target->address) + " and at " +
+                         hex_addr(existing->second)};
+        }
+    }
+    if (module.image.gp_known && defined.find("_gp") == defined.end()) {
+        const auto [existing, inserted] = absolutes.emplace("_gp", module.image.gp);
+        if (!inserted && existing->second != module.image.gp) {
+            return Error{"symbol _gp is at " + hex_addr(existing->second) + " and gp is " + hex_addr(module.image.gp)};
+        }
+    }
+
+    auto ordered = module.delinks.sections;
+    std::sort(ordered.begin(), ordered.end(), [](const Section& left, const Section& right) {
+        if (left.start != right.start) {
+            return left.start < right.start;
+        }
+        return left.name < right.name;
+    });
+    std::string script;
+    std::set<std::string> used_sections;
+    for (std::size_t index = 0; index < ordered.size(); ++index) {
+        const auto& section = ordered[index];
+        const auto name = psyq_section_name(section.name);
+        if (!used_sections.insert(name).second) {
+            return Error{"section " + section.name + " and another section both use the PSYQ section " + name};
+        }
+        const auto group = "s" + std::to_string(index);
+        script += group;
+        script += " group org(";
+        script += psyq_dollar(section.start);
+        script += ")\r\n section ";
+        script += name;
+        script += ',';
+        script += group;
+        script += "\r\n";
+    }
+    for (const auto& file : module.delinks.files) {
+        if (file.sections.empty()) {
+            continue;
+        }
+        script += " include ";
+        script += object_script_path(file);
+        script += "\r\n";
+    }
+    for (const auto& [name, address] : absolutes) {
+        script += name;
+        script += " equ ";
+        script += psyq_dollar(address);
+        script += "\r\n";
+    }
+    return script;
+}
+
+DelinkModuleCheck compare_linked(const std::string& name, const std::vector<std::uint8_t>& linked, const LoadImage& image,
+                                 const DelinkSet& set) {
+    DelinkModuleCheck check;
+    check.module = name;
+    check.image_size = image.bytes.size();
+    if (set.sections.empty()) {
+        return check;
+    }
+    std::uint32_t origin = set.sections[0].start;
+    for (const auto& section : set.sections) {
+        if (section.start < origin) {
+            origin = section.start;
+        }
+    }
+    const auto fail = [&](std::size_t at) {
+        check.mismatch_at = at;
+        return check;
+    };
+    const auto base = static_cast<std::uint64_t>(image.base);
+    const auto start = static_cast<std::uint64_t>(origin);
+    for (std::size_t offset = 0; offset < image.bytes.size(); ++offset) {
+        const auto address = base + static_cast<std::uint64_t>(offset);
+        if (address < start) {
+            return fail(offset);
+        }
+        const auto index = address - start;
+        if (index >= linked.size() || linked[static_cast<std::size_t>(index)] != image.bytes[offset]) {
+            return fail(offset);
+        }
+    }
+    for (std::size_t index = 0; index < linked.size(); ++index) {
+        const auto address = start + static_cast<std::uint64_t>(index);
+        if (address < base) {
+            if (linked[index] != 0) {
+                return fail(0);
+            }
+            continue;
+        }
+        const auto offset = static_cast<std::size_t>(address - base);
+        if (offset >= image.bytes.size() && linked[index] != 0) {
+            return fail(offset);
+        }
+    }
+    check.match = true;
+    return check;
 }
 
 }  // namespace
@@ -2097,6 +2304,15 @@ Result<DelinkReport> delink(const DelinkOptions& options) {
             pending.push_back(std::move(object));
         }
     }
+    std::vector<std::string> script_text;
+    script_text.reserve(modules.size());
+    for (const auto& module : modules) {
+        auto script = module_linker_script(module, modules);
+        if (!script) {
+            return script.error();
+        }
+        script_text.push_back(std::move(script.value()));
+    }
     DelinkReport report;
     for (const auto& object : pending) {
         const auto written = write_binary_file(object.report.path, object.bytes);
@@ -2105,7 +2321,73 @@ Result<DelinkReport> delink(const DelinkOptions& options) {
         }
         report.objects.push_back(object.report);
     }
+    for (std::size_t index = 0; index < modules.size(); ++index) {
+        const auto path = options.output / (modules[index].spec.name + ".lnk");
+        const auto& text = script_text[index];
+        const auto written = write_binary_file(
+            path, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+        if (!written) {
+            return written.error();
+        }
+        report.scripts.push_back(path);
+    }
     return report;
+}
+
+Result<std::vector<DelinkModuleCheck>> check_delink(const DelinkOptions& options) {
+    struct WorkDir {
+        std::filesystem::path path;
+        ~WorkDir() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    };
+    static std::atomic<unsigned> next_work{0};
+    const auto work_name = std::to_string(
+#ifdef _WIN32
+                               _getpid()
+#else
+                               getpid()
+#endif
+                               ) +
+                           "-" + std::to_string(next_work.fetch_add(1));
+    WorkDir work;
+    work.path = std::filesystem::temp_directory_path() / ("psd-delink-check-" + work_name);
+    std::error_code error;
+    std::filesystem::remove_all(work.path, error);
+    std::filesystem::create_directories(work.path, error);
+    if (error) {
+        return Error{"could not create a directory for the linker"};
+    }
+
+    auto staged = options;
+    staged.output = work.path;
+    const auto report = delink(staged);
+    if (!report) {
+        return report.error();
+    }
+
+    std::vector<DelinkModuleCheck> checks;
+    checks.reserve(staged.modules.size());
+    for (const auto& spec : staged.modules) {
+        auto image = load_image(spec);
+        if (!image) {
+            return image.error();
+        }
+        auto sections = parse_delinks(spec.delinks);
+        if (!sections) {
+            return sections.error();
+        }
+        auto linked = link_psyq_script(work.path / (spec.name + ".lnk"));
+        if (!linked) {
+            if (linked.message().find("was not found") != std::string::npos) {
+                return linked.error();
+            }
+            return Error{spec.name + ": " + linked.message()};
+        }
+        checks.push_back(compare_linked(spec.name, linked.value(), image.value(), sections.value()));
+    }
+    return checks;
 }
 
 }  // namespace psd

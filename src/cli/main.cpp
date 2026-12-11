@@ -178,6 +178,69 @@ psd::Result<std::uint32_t> parse_cli_u32(std::string_view text) {
     return static_cast<std::uint32_t>(value);
 }
 
+int load_cli_delink(psd::DelinkOptions& options, bool require_output, const char* command, const std::string& config,
+                    const std::string& executable, const std::string& output, const std::string& delinks,
+                    const std::string& symbols, const std::string& relocs, const std::string& name,
+                    const std::string& base_text, const std::string& gp_text) {
+    const bool direct = !executable.empty() || !delinks.empty() || !symbols.empty() || !relocs.empty() || !name.empty() ||
+                        !base_text.empty() || !gp_text.empty();
+    if (!config.empty()) {
+        if (direct) {
+            fmt::print(stderr, "{} accepts either -c or the executable and text files, not both\n", command);
+            return 2;
+        }
+        const auto loaded = psd::load_delink_config(psd::path_from_utf8(config));
+        if (!loaded) {
+            fmt::print(stderr, "{}\n", loaded.message());
+            return 1;
+        }
+        options = loaded.value();
+        if (!output.empty()) {
+            options.output = psd::path_from_utf8(output);
+        }
+        if (require_output && options.output.empty()) {
+            fmt::print(stderr, "{} needs -o or an output directory in the config\n", command);
+            return 2;
+        }
+        return 0;
+    }
+    if (executable.empty() || delinks.empty() || symbols.empty() || relocs.empty() || (require_output && output.empty())) {
+        if (require_output) {
+            fmt::print(stderr, "{} needs an executable, -o, --delinks, --symbols, and --relocs\n", command);
+        } else {
+            fmt::print(stderr, "{} needs an executable, --delinks, --symbols, and --relocs\n", command);
+        }
+        return 2;
+    }
+    psd::DelinkModuleSpec spec;
+    spec.name = name.empty() ? "main" : name;
+    spec.binary = psd::path_from_utf8(executable);
+    spec.delinks = psd::path_from_utf8(delinks);
+    spec.symbols = psd::path_from_utf8(symbols);
+    spec.relocs = psd::path_from_utf8(relocs);
+    if (!base_text.empty()) {
+        const auto parsed = parse_cli_u32(base_text);
+        if (!parsed) {
+            fmt::print(stderr, "--base {}\n", parsed.message());
+            return 2;
+        }
+        spec.base = parsed.value();
+    }
+    if (!gp_text.empty()) {
+        const auto parsed = parse_cli_u32(gp_text);
+        if (!parsed) {
+            fmt::print(stderr, "--gp {}\n", parsed.message());
+            return 2;
+        }
+        spec.gp = parsed.value();
+    }
+    if (!output.empty()) {
+        options.output = psd::path_from_utf8(output);
+    }
+    options.modules.push_back(std::move(spec));
+    return 0;
+}
+
 }  // namespace
 
 #ifdef _WIN32
@@ -216,6 +279,7 @@ int main(int argc, char** argv) {
         "  psd disc verify game.cue rebuilt.cue\n"
         "  psd exe disasm SLUS_003.39 -o asm\n"
         "  psd exe check -a asm SLUS_003.39\n"
+        "  psd exe check SLUS_003.39 --delinks delinks.txt --symbols symbols.txt --relocs relocs.txt\n"
         "  psd exe delink SLUS_003.39 -o build/delinks --delinks delinks.txt --symbols symbols.txt --relocs relocs.txt");
 
     auto* disc = app.add_subcommand("disc", "Read, extract, rebuild, or verify a disc image");
@@ -260,12 +324,12 @@ int main(int argc, char** argv) {
 
     auto* exe = app.add_subcommand("exe", "Disassemble, check, or delink a PS-X EXE");
     exe->require_subcommand(1);
-    auto* disasm = exe->add_subcommand("disasm", "Write MIPS assembly that rebuilds the executable");
+    auto* disasm = exe->add_subcommand("disasm", "Write MIPS assembly. The listing does not target one assembler");
     disasm->add_option("inputs", exe_inputs, "PS-X EXE files")->required()->expected(-1);
     disasm->add_option("-o,--output", output, "Directory for the assembly")->required();
-    auto* check = exe->add_subcommand("check", "Assemble the disassembly and compare it to the executable");
-    check->add_option("inputs", exe_inputs, "PS-X EXE files")->required()->expected(-1);
-    check->add_option("-a,--asm", asm_root, "Directory of the disassembly")->required();
+    auto* check = exe->add_subcommand("check", "Assemble a disassembly, or link a delink, and compare it to the executable");
+    check->add_option("inputs", exe_inputs, "PS-X EXE files, or one image when linking a delink")->expected(-1);
+    check->add_option("-a,--asm", asm_root, "Directory of the disassembly");
 
     std::string delink_config;
     std::string delinks_path;
@@ -275,9 +339,9 @@ int main(int argc, char** argv) {
     std::string base_text;
     std::string gp_text;
     std::string delink_exe;
-    auto* delink_cmd = exe->add_subcommand("delink", "Split a PS-X EXE into relocatable ELF objects");
+    auto* delink_cmd = exe->add_subcommand("delink", "Split a PS-X EXE into relocatable PSYQ objects");
     delink_cmd->add_option("-c,--config", delink_config, "JSON file naming the modules");
-    delink_cmd->add_option("-o,--output", output, "Directory for the ELF objects");
+    delink_cmd->add_option("-o,--output", output, "Directory for the PSYQ objects");
     delink_cmd->add_option("--delinks", delinks_path, "delinks.txt for one executable");
     delink_cmd->add_option("--symbols", symbols_path, "symbols.txt for one executable");
     delink_cmd->add_option("--relocs", relocs_path, "relocs.txt for one executable");
@@ -285,6 +349,13 @@ int main(int argc, char** argv) {
     delink_cmd->add_option("--base", base_text, "Load address for a raw image");
     delink_cmd->add_option("--gp", gp_text, "gp value for a raw image");
     delink_cmd->add_option("executable", delink_exe, "PS-X EXE, or a raw image with --base");
+    check->add_option("-c,--config", delink_config, "JSON file naming the modules");
+    check->add_option("--delinks", delinks_path, "delinks.txt for one executable");
+    check->add_option("--symbols", symbols_path, "symbols.txt for one executable");
+    check->add_option("--relocs", relocs_path, "relocs.txt for one executable");
+    check->add_option("--name", module_name, "Module name for one executable");
+    check->add_option("--base", base_text, "Load address for a raw image");
+    check->add_option("--gp", gp_text, "gp value for a raw image");
 
     try {
 #ifdef _WIN32
@@ -392,85 +463,90 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (check->parsed()) {
-            const bool separate = exe_inputs.size() > 1;
+            const bool delink_flags = !delink_config.empty() || !delinks_path.empty() || !symbols_path.empty() ||
+                                      !relocs_path.empty() || !module_name.empty() || !base_text.empty() || !gp_text.empty();
+            const bool assembly = !asm_root.empty();
+            if (assembly && delink_flags) {
+                fmt::print(stderr, "exe check accepts either -a or a delink, not both\n");
+                return 2;
+            }
+            if (!assembly && !delink_flags) {
+                fmt::print(stderr,
+                           "exe check needs -a and an executable, or an executable, --delinks, --symbols, and --relocs\n");
+                return 2;
+            }
+            if (assembly) {
+                if (exe_inputs.empty()) {
+                    fmt::print(stderr, "exe check needs an executable\n");
+                    return 2;
+                }
+                const bool separate = exe_inputs.size() > 1;
+                bool matched = true;
+                for (const auto& exe_input : exe_inputs) {
+                    const auto exe_path = psd::path_from_utf8(exe_input);
+                    auto directory = psd::path_from_utf8(asm_root);
+                    if (separate) {
+                        directory /= exe_path.filename();
+                    }
+                    const auto bytes = psd::read_binary_file(exe_path);
+                    if (!bytes) {
+                        fmt::print(stderr, "{}\n", bytes.message());
+                        return 1;
+                    }
+                    const auto result = psd::check_psx_assembly(directory, bytes.value());
+                    if (!result) {
+                        fmt::print(stderr, "{}\n", result.message());
+                        return 1;
+                    }
+                    const auto name = psd::path_to_utf8(exe_path.filename());
+                    if (!result.value().match) {
+                        fmt::print(stderr, "mismatch {} at {:X}\n", name, result.value().mismatch_at);
+                        matched = false;
+                        continue;
+                    }
+                    fmt::print("match {} {}\n", name, bytes.value().size());
+                }
+                return matched ? 0 : 1;
+            }
+            std::string executable;
+            if (delink_config.empty()) {
+                if (exe_inputs.size() != 1) {
+                    fmt::print(stderr, "exe check needs one executable to link\n");
+                    return 2;
+                }
+                executable = exe_inputs[0];
+            } else if (!exe_inputs.empty()) {
+                fmt::print(stderr, "exe check accepts either -c or the executable and text files, not both\n");
+                return 2;
+            }
+            psd::DelinkOptions linked_options;
+            const auto usage = load_cli_delink(linked_options, false, "exe check", delink_config, executable, output, delinks_path,
+                                               symbols_path, relocs_path, module_name, base_text, gp_text);
+            if (usage != 0) {
+                return usage;
+            }
+            const auto linked = psd::check_delink(linked_options);
+            if (!linked) {
+                fmt::print(stderr, "{}\n", linked.message());
+                return 1;
+            }
             bool matched = true;
-            for (const auto& exe_input : exe_inputs) {
-                const auto exe_path = psd::path_from_utf8(exe_input);
-                auto directory = psd::path_from_utf8(asm_root);
-                if (separate) {
-                    directory /= exe_path.filename();
-                }
-                const auto bytes = psd::read_binary_file(exe_path);
-                if (!bytes) {
-                    fmt::print(stderr, "{}\n", bytes.message());
-                    return 1;
-                }
-                const auto result = psd::check_psx_assembly(directory, bytes.value());
-                if (!result) {
-                    fmt::print(stderr, "{}\n", result.message());
-                    return 1;
-                }
-                const auto name = psd::path_to_utf8(exe_path.filename());
-                if (!result.value().match) {
-                    fmt::print(stderr, "mismatch {} at {:X}\n", name, result.value().mismatch_at);
+            for (const auto& module : linked.value()) {
+                if (!module.match) {
+                    fmt::print(stderr, "mismatch {} at {:X}\n", module.module, module.mismatch_at);
                     matched = false;
                     continue;
                 }
-                fmt::print("match {} {}\n", name, bytes.value().size());
+                fmt::print("match {} {}\n", module.module, module.image_size);
             }
             return matched ? 0 : 1;
         }
         if (delink_cmd->parsed()) {
-            const bool direct = !delink_exe.empty() || !delinks_path.empty() || !symbols_path.empty() || !relocs_path.empty() ||
-                                !module_name.empty() || !base_text.empty() || !gp_text.empty();
             psd::DelinkOptions options;
-            if (!delink_config.empty()) {
-                if (direct) {
-                    fmt::print(stderr, "exe delink accepts either -c or the executable and text files, not both\n");
-                    return 2;
-                }
-                const auto loaded = psd::load_delink_config(psd::path_from_utf8(delink_config));
-                if (!loaded) {
-                    fmt::print(stderr, "{}\n", loaded.message());
-                    return 1;
-                }
-                options = loaded.value();
-                if (!output.empty()) {
-                    options.output = psd::path_from_utf8(output);
-                }
-                if (options.output.empty()) {
-                    fmt::print(stderr, "exe delink needs -o or an output directory in the config\n");
-                    return 2;
-                }
-            } else {
-                if (delink_exe.empty() || output.empty() || delinks_path.empty() || symbols_path.empty() || relocs_path.empty()) {
-                    fmt::print(stderr, "exe delink needs an executable, -o, --delinks, --symbols, and --relocs\n");
-                    return 2;
-                }
-                psd::DelinkModuleSpec spec;
-                spec.name = module_name.empty() ? "main" : module_name;
-                spec.binary = psd::path_from_utf8(delink_exe);
-                spec.delinks = psd::path_from_utf8(delinks_path);
-                spec.symbols = psd::path_from_utf8(symbols_path);
-                spec.relocs = psd::path_from_utf8(relocs_path);
-                if (!base_text.empty()) {
-                    const auto parsed = parse_cli_u32(base_text);
-                    if (!parsed) {
-                        fmt::print(stderr, "--base {}\n", parsed.message());
-                        return 2;
-                    }
-                    spec.base = parsed.value();
-                }
-                if (!gp_text.empty()) {
-                    const auto parsed = parse_cli_u32(gp_text);
-                    if (!parsed) {
-                        fmt::print(stderr, "--gp {}\n", parsed.message());
-                        return 2;
-                    }
-                    spec.gp = parsed.value();
-                }
-                options.output = psd::path_from_utf8(output);
-                options.modules.push_back(std::move(spec));
+            const auto usage = load_cli_delink(options, true, "exe delink", delink_config, delink_exe, output, delinks_path,
+                                               symbols_path, relocs_path, module_name, base_text, gp_text);
+            if (usage != 0) {
+                return usage;
             }
             const auto report = psd::delink(options);
             if (!report) {
@@ -490,6 +566,9 @@ int main(int argc, char** argv) {
             }
             for (const auto& object : objects) {
                 fmt::print("wrote {}\n", psd::path_to_utf8(object.path));
+            }
+            for (const auto& script : report.value().scripts) {
+                fmt::print("wrote {}\n", psd::path_to_utf8(script));
             }
             return 0;
         }

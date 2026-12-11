@@ -4,13 +4,9 @@
 
 #include <doctest/doctest.h>
 
-#include <cctype>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -67,56 +63,194 @@ std::uint32_t read_u32(const std::vector<std::uint8_t>& bytes, std::size_t offse
            (static_cast<std::uint32_t>(bytes[offset + 3U]) << 24U);
 }
 
-struct ElfSection {
-    std::string name;
-    std::uint32_t type = 0;
-    std::uint32_t flags = 0;
+struct ObjRel {
     std::uint32_t offset = 0;
+    std::uint32_t symbol = 0;
+    std::uint32_t type = 0;
+};
+
+struct ObjSection {
+    std::string name;
+    int id = 0;
+    std::vector<std::uint8_t> bytes;
     std::uint32_t size = 0;
-    std::uint32_t link = 0;
-    std::uint32_t info = 0;
+    std::vector<ObjRel> relocs;
+};
+
+struct ObjSym {
+    std::string name;
+    std::uint32_t value = 0;
     std::uint32_t index = 0;
+    int section = -1;
+    bool defined = false;
 };
 
-struct ElfView {
-    std::vector<ElfSection> sections;
+struct ObjView {
+    std::vector<ObjSection> sections;
+    std::vector<ObjSym> symbols;
 };
 
-ElfView read_elf(const std::vector<std::uint8_t>& bytes) {
-    if (bytes.size() < 52 || bytes[0] != 0x7F || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F') {
-        throw std::runtime_error("delink object is not an ELF file");
+void need(const std::vector<std::uint8_t>& bytes, std::size_t cursor, std::size_t count) {
+    if (cursor > bytes.size() || count > bytes.size() - cursor) {
+        throw std::runtime_error("delink object is truncated");
     }
-    const auto shoff = read_u32(bytes, 32);
-    const auto shentsize = read_u16(bytes, 46);
-    const auto shnum = read_u16(bytes, 48);
-    const auto shstrndx = read_u16(bytes, 50);
-    if (shentsize < 40 || static_cast<std::size_t>(shoff) + static_cast<std::size_t>(shnum) * shentsize > bytes.size()) {
-        throw std::runtime_error("delink object has a truncated section table");
-    }
-    const auto str_header = static_cast<std::size_t>(shoff) + static_cast<std::size_t>(shstrndx) * shentsize;
-    const auto str_off = read_u32(bytes, str_header + 16U);
-    ElfView view;
-    view.sections.resize(shnum);
-    for (std::uint16_t index = 0; index < shnum; ++index) {
-        const auto header = static_cast<std::size_t>(shoff) + static_cast<std::size_t>(index) * shentsize;
-        const auto name_off = read_u32(bytes, header);
-        std::string name;
-        for (std::size_t cursor = static_cast<std::size_t>(str_off) + name_off; cursor < bytes.size() && bytes[cursor] != 0; ++cursor) {
-            name.push_back(static_cast<char>(bytes[cursor]));
+}
+
+std::size_t skip_expression(const std::vector<std::uint8_t>& bytes, std::size_t cursor, std::uint32_t& symbol) {
+    symbol = 0;
+    while (cursor < bytes.size()) {
+        const auto op = bytes[cursor];
+        if (op == 0x2C || op == 0x2E || op == 0x32) {
+            need(bytes, cursor, 2);
+            const auto sub = bytes[cursor + 1U];
+            if (sub == 0x00) {
+                need(bytes, cursor, 6);
+                cursor += 6U;
+            } else if (op == 0x2E && sub == 0x2C) {
+                need(bytes, cursor, 3);
+                cursor += 3U;
+            } else if (sub == 0x04) {
+                need(bytes, cursor, 9);
+                cursor += 9U;
+            } else {
+                throw std::runtime_error("PSYQ relocation expression is not recognized");
+            }
+        } else if (op == 0x02) {
+            need(bytes, cursor, 3);
+            const auto index = read_u16(bytes, cursor + 1U);
+            if (index == 0U) {
+                need(bytes, cursor, 7);
+                cursor += 7U;
+            } else {
+                symbol = index;
+                return cursor + 3U;
+            }
+        } else {
+            return cursor;
         }
-        view.sections[index].name = std::move(name);
-        view.sections[index].type = read_u32(bytes, header + 4U);
-        view.sections[index].flags = read_u32(bytes, header + 8U);
-        view.sections[index].offset = read_u32(bytes, header + 16U);
-        view.sections[index].size = read_u32(bytes, header + 20U);
-        view.sections[index].link = read_u32(bytes, header + 24U);
-        view.sections[index].info = read_u32(bytes, header + 28U);
-        view.sections[index].index = index;
+    }
+    return cursor;
+}
+
+ObjSection& take_section(ObjView& view, const std::vector<std::string>& names, int id) {
+    for (auto& section : view.sections) {
+        if (section.id == id) {
+            return section;
+        }
+    }
+    if (id <= 0 || static_cast<std::size_t>(id) >= names.size() || names[static_cast<std::size_t>(id)].empty()) {
+        throw std::runtime_error("PSYQ object selects an unknown section");
+    }
+    ObjSection section;
+    section.name = names[static_cast<std::size_t>(id)];
+    section.id = id;
+    view.sections.push_back(std::move(section));
+    return view.sections.back();
+}
+
+ObjView read_obj(const std::vector<std::uint8_t>& bytes) {
+    if (bytes.size() < 6 || bytes[0] != 'L' || bytes[1] != 'N' || bytes[2] != 'K' || bytes[3] != 0x02) {
+        throw std::runtime_error("delink object is not a PSYQ object");
+    }
+    std::vector<std::string> names;
+    std::size_t cursor = 6;
+    while (cursor < bytes.size() && bytes[cursor] == 0x10) {
+        need(bytes, cursor, 7);
+        const auto id = read_u32(bytes, cursor + 1U);
+        const auto flags = bytes[cursor + 5U];
+        const auto length = bytes[cursor + 6U];
+        if (flags != 0x08) {
+            throw std::runtime_error("PSYQ section dictionary is not recognized");
+        }
+        need(bytes, cursor + 7U, length);
+        if (id >= names.size()) {
+            names.resize(static_cast<std::size_t>(id) + 1U);
+        }
+        names[id] = std::string(reinterpret_cast<const char*>(bytes.data() + cursor + 7U), length);
+        cursor += 7U + length;
+    }
+    ObjView view;
+    int selected = 0;
+    bool have_chunk = false;
+    std::uint32_t chunk_base = 0;
+    while (cursor < bytes.size()) {
+        const auto op = bytes[cursor];
+        if (op == 0x00) {
+            break;
+        }
+        if (op == 0x06) {
+            need(bytes, cursor, 3);
+            selected = bytes[cursor + 1U];
+            have_chunk = false;
+            cursor += 3U;
+        } else if (op == 0x02) {
+            need(bytes, cursor, 3);
+            const auto count = read_u16(bytes, cursor + 1U);
+            need(bytes, cursor + 3U, count);
+            auto& section = take_section(view, names, selected);
+            chunk_base = static_cast<std::uint32_t>(section.bytes.size());
+            section.bytes.insert(section.bytes.end(), bytes.begin() + static_cast<std::ptrdiff_t>(cursor + 3U),
+                                 bytes.begin() + static_cast<std::ptrdiff_t>(cursor + 3U + count));
+            section.size = static_cast<std::uint32_t>(section.bytes.size());
+            have_chunk = true;
+            cursor += 3U + count;
+        } else if (op == 0x08) {
+            need(bytes, cursor, 5);
+            auto& section = take_section(view, names, selected);
+            const auto count = read_u32(bytes, cursor + 1U);
+            section.size += count;
+            cursor += 5U;
+        } else if (op == 0x0A) {
+            need(bytes, cursor, 4);
+            if (!have_chunk) {
+                throw std::runtime_error("PSYQ relocation is not attached to section bytes");
+            }
+            const auto type = bytes[cursor + 1U];
+            const auto offset = read_u16(bytes, cursor + 2U);
+            std::uint32_t symbol = 0;
+            cursor = skip_expression(bytes, cursor + 4U, symbol);
+            ObjRel reloc;
+            reloc.offset = chunk_base + offset;
+            reloc.symbol = symbol;
+            reloc.type = type;
+            take_section(view, names, selected).relocs.push_back(reloc);
+        } else if (op == 0x0C) {
+            need(bytes, cursor, 10);
+            const auto index = read_u16(bytes, cursor + 1U);
+            const auto section_id = static_cast<int>(read_u16(bytes, cursor + 3U));
+            const auto value = read_u32(bytes, cursor + 5U);
+            const auto length = bytes[cursor + 9U];
+            need(bytes, cursor + 10U, length);
+            ObjSym symbol;
+            symbol.name = std::string(reinterpret_cast<const char*>(bytes.data() + cursor + 10U), length);
+            symbol.value = value;
+            symbol.index = index;
+            symbol.section = section_id;
+            symbol.defined = true;
+            view.symbols.push_back(std::move(symbol));
+            cursor += 10U + length;
+        } else if (op == 0x0E) {
+            need(bytes, cursor, 4);
+            const auto index = read_u16(bytes, cursor + 1U);
+            const auto length = bytes[cursor + 3U];
+            need(bytes, cursor + 4U, length);
+            ObjSym symbol;
+            symbol.name = std::string(reinterpret_cast<const char*>(bytes.data() + cursor + 4U), length);
+            symbol.index = index;
+            symbol.defined = false;
+            view.symbols.push_back(std::move(symbol));
+            cursor += 4U + length;
+        } else {
+            throw std::runtime_error("PSYQ object has an unknown record");
+        }
     }
     return view;
 }
 
-const ElfSection* find_section(const ElfView& view, std::string_view name) {
+const ObjSection* find_section(const ObjView& view, std::string_view name) {
+    if (name == ".rodata") {
+        name = ".rdata";
+    }
     for (const auto& section : view.sections) {
         if (section.name == name) {
             return &section;
@@ -125,77 +259,30 @@ const ElfSection* find_section(const ElfView& view, std::string_view name) {
     return nullptr;
 }
 
-std::vector<std::uint32_t> section_words(const std::vector<std::uint8_t>& bytes, const ElfSection& section) {
-    if (section.size % 4U != 0U || static_cast<std::size_t>(section.offset) + section.size > bytes.size()) {
+std::vector<std::uint32_t> section_words(const std::vector<std::uint8_t>&, const ObjSection& section) {
+    if (section.bytes.size() % 4U != 0U) {
         throw std::runtime_error("section " + section.name + " is not a sequence of words");
     }
     std::vector<std::uint32_t> words;
-    for (std::uint32_t offset = 0; offset < section.size; offset += 4U) {
-        words.push_back(read_u32(bytes, static_cast<std::size_t>(section.offset) + offset));
+    for (std::uint32_t offset = 0; offset < section.bytes.size(); offset += 4U) {
+        words.push_back(read_u32(section.bytes, offset));
     }
     return words;
 }
 
-struct ElfRel {
-    std::uint32_t offset = 0;
-    std::uint32_t symbol = 0;
-    std::uint32_t type = 0;
-};
-
-std::vector<ElfRel> section_relocs(const std::vector<std::uint8_t>& bytes, const ElfSection& section) {
-    if (section.size % 8U != 0U || static_cast<std::size_t>(section.offset) + section.size > bytes.size()) {
-        throw std::runtime_error("relocation section " + section.name + " is truncated");
-    }
-    std::vector<ElfRel> relocs;
-    for (std::uint32_t offset = 0; offset < section.size; offset += 8U) {
-        const auto at = static_cast<std::size_t>(section.offset) + offset;
-        const auto info = read_u32(bytes, at + 4U);
-        relocs.push_back(ElfRel{read_u32(bytes, at), info >> 8U, info & 0xFFU});
-    }
-    return relocs;
-}
-
-struct ElfSym {
-    std::string name;
-    std::uint32_t value = 0;
-    std::uint32_t size = 0;
-    std::uint8_t info = 0;
-    std::uint16_t shndx = 0;
-};
-
-std::vector<ElfSym> read_symbols(const std::vector<std::uint8_t>& bytes, const ElfView& view) {
-    const auto* symtab = find_section(view, ".symtab");
-    const auto* strtab = find_section(view, ".strtab");
-    if (symtab == nullptr || strtab == nullptr || symtab->size % 16U != 0U) {
-        throw std::runtime_error("delink object has no symbol table");
-    }
-    std::vector<ElfSym> symbols;
-    for (std::uint32_t offset = 0; offset < symtab->size; offset += 16U) {
-        const auto at = static_cast<std::size_t>(symtab->offset) + offset;
-        const auto name_off = read_u32(bytes, at);
-        std::string name;
-        for (std::size_t cursor = static_cast<std::size_t>(strtab->offset) + name_off;
-             cursor < bytes.size() && bytes[cursor] != 0; ++cursor) {
-            name.push_back(static_cast<char>(bytes[cursor]));
-        }
-        ElfSym symbol;
-        symbol.name = std::move(name);
-        symbol.value = read_u32(bytes, at + 4U);
-        symbol.size = read_u32(bytes, at + 8U);
-        symbol.info = bytes[at + 12U];
-        symbol.shndx = read_u16(bytes, at + 14U);
-        symbols.push_back(std::move(symbol));
-    }
-    return symbols;
-}
-
-const ElfSym* find_symbol(const std::vector<ElfSym>& symbols, std::string_view name) {
+const ObjSym* find_symbol(const std::vector<ObjSym>& symbols, std::string_view name) {
+    const std::string local_suffix = std::string(".") + std::string(name);
+    const ObjSym* local = nullptr;
     for (const auto& symbol : symbols) {
         if (symbol.name == name) {
             return &symbol;
         }
+        if (symbol.name.size() > local_suffix.size() &&
+            symbol.name.compare(symbol.name.size() - local_suffix.size(), local_suffix.size(), local_suffix) == 0) {
+            local = &symbol;
+        }
     }
-    return nullptr;
+    return local;
 }
 
 std::string hex8(std::uint32_t value) {
@@ -233,132 +320,25 @@ psd::DelinkOptions one_module(const std::filesystem::path& dir, const std::files
     return options;
 }
 
-std::string shell_quote(std::string_view text) {
-    std::string quoted = "'";
-    for (const char character : text) {
-        if (character == '\'') {
-            quoted += "'\\''";
-        } else {
-            quoted.push_back(character);
+void expect_linked(const psd::DelinkOptions& options) {
+    const auto checked = psd::check_delink(options);
+    if (!checked.ok()) {
+        if (checked.message().find("was not found") != std::string::npos) {
+            return;
+        }
+        FAIL(checked.message());
+    }
+    REQUIRE(checked.value().size() == options.modules.size());
+    for (const auto& module : checked.value()) {
+        if (!module.match) {
+            FAIL(module.module << " linked image differs at 0x" << std::hex << module.mismatch_at);
         }
     }
-    quoted.push_back('\'');
-    return quoted;
 }
 
-std::string command_quote(std::string_view text) {
-#ifdef _WIN32
-    std::string quoted = "\"";
-    for (const char character : text) {
-        if (character == '"') {
-            quoted += "\\\"";
-        } else {
-            quoted.push_back(character);
-        }
-    }
-    quoted.push_back('"');
-    return quoted;
-#else
-    return shell_quote(text);
-#endif
-}
-
-std::string to_wsl(const std::filesystem::path& path) {
-    const auto text = path.generic_string();
-    if (text.size() < 2 || text[1] != ':') {
-        return text;
-    }
-    const auto drive = static_cast<char>(std::tolower(static_cast<unsigned char>(text[0])));
-    return std::string("/mnt/") + drive + text.substr(2);
-}
-
-bool is_elf_file(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    char magic[4] = {};
-    input.read(magic, 4);
-    return input.gcount() == 4 && static_cast<unsigned char>(magic[0]) == 0x7F && magic[1] == 'E' && magic[2] == 'L' &&
-           magic[3] == 'F';
-}
-
-struct LinkTools {
-    std::filesystem::path prefix;
-    bool via_wsl = false;
-};
-
-std::optional<LinkTools> find_link_tools() {
-    std::filesystem::path prefix;
-    if (const char* env = std::getenv("MIPSEL_PREFIX")) {
-        if (env[0] != '\0') {
-            prefix = psd::path_from_utf8(env);
-        }
-    }
-#ifdef _WIN32
-    if (prefix.empty()) {
-        prefix = std::filesystem::temp_directory_path() / "mipsel-tools" / "usr";
-    }
-#endif
-    std::error_code error;
-    const auto as = prefix / "bin" / "mipsel-linux-gnu-as";
-    if (prefix.empty() || !std::filesystem::is_regular_file(as, error)) {
-        return std::nullopt;
-    }
-    LinkTools tools;
-    tools.prefix = prefix;
-#ifdef _WIN32
-    tools.via_wsl = is_elf_file(as);
-    if (!tools.via_wsl) {
-        return std::nullopt;
-    }
-#endif
-    return tools;
-}
-
-std::string tool_for(const LinkTools& tools, const char* name) {
-    const auto path = tools.prefix / "bin" / name;
-    return tools.via_wsl ? to_wsl(path) : path.generic_string();
-}
-
-std::string path_for(const LinkTools& tools, const std::filesystem::path& path) {
-    return tools.via_wsl ? to_wsl(path) : path.generic_string();
-}
-
-std::vector<std::uint8_t> link_objects(const LinkTools& tools, const std::filesystem::path& dir, std::string_view script,
-                                       const std::vector<std::filesystem::path>& objects) {
-    const auto script_path = dir / "link.ld";
-    const auto log_path = dir / "link.log";
-    const auto elf_path = dir / "linked.elf";
-    const auto bin_path = dir / "linked.bin";
-    write_text(script_path, script);
-    const auto library = path_for(tools, tools.prefix / "lib" / "x86_64-linux-gnu");
-    std::string body = "#!/bin/bash\nset -eu\nexec > " + shell_quote(path_for(tools, log_path)) + " 2>&1\nexport LD_LIBRARY_PATH=" +
-                       shell_quote(library) + "\n" + shell_quote(tool_for(tools, "mipsel-linux-gnu-ld")) +
-                       " -EL -G0 -T " + shell_quote(path_for(tools, script_path)) + " --no-check-sections -o " +
-                       shell_quote(path_for(tools, elf_path));
-    for (const auto& object : objects) {
-        body += " ";
-        body += shell_quote(path_for(tools, object));
-    }
-    body += "\n";
-    body += shell_quote(tool_for(tools, "mipsel-linux-gnu-objcopy"));
-    body += " -O binary ";
-    body += shell_quote(path_for(tools, elf_path));
-    body += " ";
-    body += shell_quote(path_for(tools, bin_path));
-    body += "\n";
-    const auto script_file = dir / "link.sh";
-    write_text(script_file, body);
-    const auto script_arg = tools.via_wsl ? to_wsl(script_file) : script_file.generic_string();
-    const auto command = std::string(tools.via_wsl ? "wsl -e bash " : "bash ") + command_quote(script_arg);
-    if (std::system(command.c_str()) != 0) {
-        const auto log = psd::read_binary_file(log_path);
-        std::string detail = "the MIPS linker failed";
-        if (log.ok()) {
-            detail.append("\n");
-            detail.append(reinterpret_cast<const char*>(log.value().data()), log.value().size());
-        }
-        throw std::runtime_error(detail);
-    }
-    return psd::test::must(psd::read_binary_file(bin_path));
+std::string script_text(const std::filesystem::path& path) {
+    const auto bytes = psd::test::must(psd::read_binary_file(path));
+    return std::string(bytes.begin(), bytes.end());
 }
 
 void check_error(const psd::DelinkOptions& options, std::string_view fragment) {
@@ -408,29 +388,6 @@ const psd::DelinkedObject* object_named(const psd::DelinkReport& report, std::st
     return nullptr;
 }
 
-void require_same_prefix(const std::vector<std::uint8_t>& linked, const std::vector<std::uint8_t>& image) {
-    REQUIRE(linked.size() >= image.size());
-    for (std::size_t index = 0; index < image.size(); ++index) {
-        if (linked[index] != image[index]) {
-            FAIL("linked image differs at 0x" << std::hex << index);
-        }
-    }
-    for (std::size_t index = image.size(); index < linked.size(); ++index) {
-        if (linked[index] != 0) {
-            FAIL("linked padding differs at 0x" << std::hex << index);
-        }
-    }
-}
-
-void link_if_present(const std::filesystem::path& dir, std::string_view script, const std::vector<std::filesystem::path>& objects,
-                     const std::vector<std::uint8_t>& image) {
-    const auto tools = find_link_tools();
-    if (!tools) {
-        return;
-    }
-    require_same_prefix(link_objects(tools.value(), dir, script, objects), image);
-}
-
 }  // namespace
 
 TEST_CASE("delink rewrites MIPS relocations and links back to the executable") {
@@ -441,7 +398,6 @@ TEST_CASE("delink rewrites MIPS relocations and links back to the executable") {
         0x27BDFFF0U, 0x8FB30000U, 0x3C028001U, 0x0C00400BU, 0x24420034U, 0x10000001U, 0, 0x03E00008U, 0,
         0x80010000U, 0,           0x03E00008U, 0,           0x80010000U, 0x80010030U, 0x00004948U, 0x12345678U,
     };
-    const auto image = words_to_bytes(words);
     const auto gp = address(16);
     psd::test::must(psd::write_binary_file(dir / "main.exe", make_exe(words, load, gp)));
     write_text(dir / "delinks.txt",
@@ -476,26 +432,29 @@ TEST_CASE("delink rewrites MIPS relocations and links back to the executable") {
                "from:0x80010034 kind:word to:0x80010000 module:main\n"
                "from:0x80010038 kind:word to:0x8001002C module:main add:4\n");
 
-    const auto report = psd::delink(one_module(dir, dir / "main.exe"));
+    const auto options = one_module(dir, dir / "main.exe");
+    const auto report = psd::delink(options);
     if (!report.ok()) {
         FAIL(report.message());
     }
     REQUIRE(report.value().objects.size() == 4);
-    CHECK(report.value().objects[0].path.filename() == "a.o");
+    CHECK(report.value().objects[0].path.filename() == "a.obj");
     CHECK(report.value().objects[0].path.parent_path().filename() == "src");
     CHECK_FALSE(report.value().objects[0].gap);
-    CHECK(report.value().objects[1].path.filename() == "_psd_gap@main_0.o");
+    CHECK(report.value().objects[1].path.filename() == "_psd_gap@main_0.obj");
     CHECK(report.value().objects[1].gap);
-    CHECK(report.value().objects[2].path.filename() == "b.o");
-    CHECK(report.value().objects[3].path.filename() == "_psd_gap@main_1.o");
+    CHECK(report.value().objects[2].path.filename() == "b.obj");
+    CHECK(report.value().objects[3].path.filename() == "_psd_gap@main_1.obj");
     CHECK(report.value().objects[3].gap);
     CHECK(report.value().objects[0].module == "main");
 
     const auto object = psd::test::must(psd::read_binary_file(report.value().objects[0].path));
-    CHECK(read_u16(object, 16) == 1);
-    CHECK(read_u16(object, 18) == 8);
-    CHECK(read_u32(object, 36) == 0x1001U);
-    const auto view = read_elf(object);
+    REQUIRE(object.size() >= 4);
+    CHECK(object[0] == 'L');
+    CHECK(object[1] == 'N');
+    CHECK(object[2] == 'K');
+    CHECK(object[3] == 2);
+    const auto view = read_obj(object);
     const auto* text = find_section(view, ".text");
     REQUIRE(text != nullptr);
     const auto text_words = section_words(object, *text);
@@ -513,57 +472,49 @@ TEST_CASE("delink rewrites MIPS relocations and links back to the executable") {
     REQUIRE(rodata_words.size() == 2);
     CHECK(rodata_words[0] == 0U);
     CHECK(rodata_words[1] == 4U);
-    const auto* rel_text = find_section(view, ".rel.text");
-    REQUIRE(rel_text != nullptr);
-    const auto relocs = section_relocs(object, *rel_text);
+    const auto& relocs = text->relocs;
     REQUIRE(relocs.size() == 5);
-    CHECK(relocs[0].type == 7U);
+    CHECK(relocs[0].type == 0x1EU);
     CHECK(relocs[0].offset == 4U);
-    CHECK(relocs[1].type == 4U);
+    CHECK(relocs[1].type == 0x4AU);
     CHECK(relocs[1].offset == 0xCU);
-    CHECK(relocs[2].type == 5U);
+    CHECK(relocs[2].type == 0x52U);
     CHECK(relocs[2].offset == 8U);
-    CHECK(relocs[3].type == 6U);
+    CHECK(relocs[3].type == 0x54U);
     CHECK(relocs[3].offset == 0x10U);
     CHECK(relocs[2].symbol == relocs[3].symbol);
-    CHECK(relocs[4].type == 10U);
+    CHECK(relocs[4].type == 0x1EU);
     CHECK(relocs[4].offset == 0x14U);
 
     const auto gap = psd::test::must(psd::read_binary_file(report.value().objects[3].path));
-    const auto gap_view = read_elf(gap);
+    const auto gap_view = read_obj(gap);
     const auto* gap_rodata = find_section(gap_view, ".rodata");
     REQUIRE(gap_rodata != nullptr);
     const auto gap_words = section_words(gap, *gap_rodata);
     REQUIRE(gap_words.size() == 1);
     CHECK(gap_words[0] == 0x00004948U);
 
-    const auto tools = find_link_tools();
-    if (!tools) {
-        return;
-    }
-    std::vector<std::filesystem::path> objects;
-    for (const auto& item : report.value().objects) {
-        objects.push_back(item.path);
-    }
-    const auto linked = link_objects(
-        tools.value(), dir,
-        "SECTIONS {\n"
-        "  .text 0x80010000 : { *(.text) }\n"
-        "  .rodata 0x80010034 : { *(.rodata) }\n"
-        "  .data 0x80010040 : { *(.data) }\n"
-        "  .bss 0x80010044 : { *(.bss) }\n"
-        "  _gp = 0x80010040;\n"
-        "}\n",
-        objects);
-    REQUIRE(linked.size() >= image.size());
-    for (std::size_t index = 0; index < image.size(); ++index) {
-        if (linked[index] != image[index]) {
-            FAIL("linked image differs at 0x" << std::hex << index);
-        }
-    }
-    for (std::size_t index = image.size(); index < linked.size(); ++index) {
-        CHECK(linked[index] == 0);
-    }
+    REQUIRE(report.value().scripts.size() == 1);
+    CHECK(report.value().scripts[0].filename() == "main.lnk");
+    const auto script = script_text(report.value().scripts[0]);
+    const auto text_a = script.find("include src/a.obj");
+    const auto text_gap = script.find("include _psd_gap@main_0.obj");
+    const auto text_b = script.find("include src/b.obj");
+    CHECK(text_a != std::string::npos);
+    CHECK(text_gap != std::string::npos);
+    CHECK(text_b != std::string::npos);
+    CHECK(text_a < text_gap);
+    CHECK(text_gap < text_b);
+    CHECK(script.find("org($80010000)") != std::string::npos);
+    CHECK(script.find("section .text,") != std::string::npos);
+    CHECK(script.find("org($80010034)") != std::string::npos);
+    CHECK(script.find("section .rdata,") != std::string::npos);
+    CHECK(script.find("org($80010040)") != std::string::npos);
+    CHECK(script.find("section .data,") != std::string::npos);
+    CHECK(script.find("org($80010044)") != std::string::npos);
+    CHECK(script.find("section .bss,") != std::string::npos);
+    CHECK(script.find("_gp equ $80010040") != std::string::npos);
+    expect_linked(options);
 }
 
 TEST_CASE("delink reports overlap, cycles, and bad relocations") {
@@ -712,24 +663,70 @@ TEST_CASE("delink config links a call from the executable into an overlay") {
     REQUIRE(report.value().objects.size() == 2);
     CHECK(report.value().objects[0].module == "main");
     CHECK(report.value().objects[1].module == "ovl");
-    CHECK(report.value().objects[0].path.filename() == "main.o");
-    CHECK(report.value().objects[1].path.filename() == "ovl.o");
+    CHECK(report.value().objects[0].path.filename() == "main.obj");
+    CHECK(report.value().objects[1].path.filename() == "ovl.obj");
+    REQUIRE(report.value().scripts.size() == 2);
+    const auto main_script = script_text(report.value().scripts[0]);
+    const auto ovl_script = script_text(report.value().scripts[1]);
+    CHECK(main_script.find("org($80010000)") != std::string::npos);
+    CHECK(main_script.find("include src/main.obj") != std::string::npos);
+    CHECK(main_script.find("ovl_func equ $80020000") != std::string::npos);
+    CHECK(ovl_script.find("org($80020000)") != std::string::npos);
+    CHECK(ovl_script.find("include src/ovl.obj") != std::string::npos);
+    CHECK(ovl_script.find("ovl_func equ") == std::string::npos);
+    expect_linked(loaded.value());
+}
 
-    const auto tools = find_link_tools();
-    if (!tools) {
-        return;
-    }
-    const auto linked = link_objects(tools.value(), dir,
-                                     "SECTIONS {\n"
-                                     "  .text 0x80010000 : { *src/main.o(.text) }\n"
-                                     "  .ovl 0x80020000 : { *src/ovl.o(.text) }\n"
-                                     "}\n",
-                                     {report.value().objects[0].path, report.value().objects[1].path});
-    REQUIRE(linked.size() >= 0x10008U);
-    CHECK(read_u32(linked, 0) == 0x0C008000U);
-    CHECK(read_u32(linked, 4) == 0U);
-    CHECK(read_u32(linked, 0x10000U) == 0x03E00008U);
-    CHECK(read_u32(linked, 0x10004U) == 0U);
+TEST_CASE("delink rejects one symbol name at two absolute addresses") {
+    const auto dir = psd::test::make_temp_dir("delink-symbol-clash");
+    psd::test::must(psd::write_binary_file(dir / "main.exe", make_exe({0x80020000U, 0x80030000U}, 0x80010000U, 0)));
+    psd::test::must(psd::write_binary_file(dir / "a.bin", words_to_bytes({0})));
+    psd::test::must(psd::write_binary_file(dir / "b.bin", words_to_bytes({0})));
+    write_text(dir / "main_delinks.txt",
+               ".data start:0x80010000 end:0x80010008 kind:data align:4\n"
+               "src/main.cpp:\n"
+               "    .data start:0x80010000 end:0x80010008\n");
+    write_text(dir / "main_symbols.txt", "");
+    write_text(dir / "main_relocs.txt",
+               "from:0x80010000 kind:word to:0x80020000 module:a\n"
+               "from:0x80010004 kind:word to:0x80030000 module:b\n");
+    write_text(dir / "a_delinks.txt",
+               ".text start:0x80020000 end:0x80020004 kind:code align:4\n"
+               "src/a.cpp:\n    .text start:0x80020000 end:0x80020004\n");
+    write_text(dir / "a_symbols.txt", "foo kind:label addr:0x80020000\n");
+    write_text(dir / "a_relocs.txt", "");
+    write_text(dir / "b_delinks.txt",
+               ".text start:0x80030000 end:0x80030004 kind:code align:4\n"
+               "src/b.cpp:\n    .text start:0x80030000 end:0x80030004\n");
+    write_text(dir / "b_symbols.txt", "foo kind:label addr:0x80030000\n");
+    write_text(dir / "b_relocs.txt", "");
+    psd::DelinkOptions options;
+    options.output = dir / "out";
+    psd::DelinkModuleSpec main_module;
+    main_module.name = "main";
+    main_module.binary = dir / "main.exe";
+    main_module.delinks = dir / "main_delinks.txt";
+    main_module.symbols = dir / "main_symbols.txt";
+    main_module.relocs = dir / "main_relocs.txt";
+    psd::DelinkModuleSpec module_a;
+    module_a.name = "a";
+    module_a.binary = dir / "a.bin";
+    module_a.base = 0x80020000U;
+    module_a.delinks = dir / "a_delinks.txt";
+    module_a.symbols = dir / "a_symbols.txt";
+    module_a.relocs = dir / "a_relocs.txt";
+    psd::DelinkModuleSpec module_b;
+    module_b.name = "b";
+    module_b.binary = dir / "b.bin";
+    module_b.base = 0x80030000U;
+    module_b.delinks = dir / "b_delinks.txt";
+    module_b.symbols = dir / "b_symbols.txt";
+    module_b.relocs = dir / "b_relocs.txt";
+    options.modules.push_back(std::move(main_module));
+    options.modules.push_back(std::move(module_a));
+    options.modules.push_back(std::move(module_b));
+    expect_error(options, "symbol foo is at");
+    CHECK_FALSE(std::filesystem::exists(dir / "out" / "src" / "main.obj"));
 }
 
 TEST_CASE("synthetic program round-trips every relocation form") {
@@ -889,12 +886,13 @@ TEST_CASE("synthetic program round-trips every relocation form") {
     add_reloc(kAnchor + 4U, "word", late, "add:-4");
     add_reloc(kWeakPtr, "word", weak, "");
 
-    const auto report = must_delink(stage_module(dir, words, delinks, symbols, relocs, kBase, kGp));
+    const auto options = stage_module(dir, words, delinks, symbols, relocs, kBase, kGp);
+    const auto report = must_delink(options);
     REQUIRE(report.objects.size() == 6);
-    CHECK(report.objects[0].path.filename() == "data.o");
-    CHECK(report.objects[1].path.filename() == "early.o");
-    CHECK(report.objects[3].path.filename() == "mid.o");
-    CHECK(report.objects[4].path.filename() == "late.o");
+    CHECK(report.objects[0].path.filename() == "data.obj");
+    CHECK(report.objects[1].path.filename() == "early.obj");
+    CHECK(report.objects[3].path.filename() == "mid.obj");
+    CHECK(report.objects[4].path.filename() == "late.obj");
     int gaps = 0;
     for (const auto& object : report.objects) {
         if (object.gap) {
@@ -903,11 +901,10 @@ TEST_CASE("synthetic program round-trips every relocation form") {
     }
     CHECK(gaps == 2);
 
-    const auto mid_bytes = psd::test::must(psd::read_binary_file(object_named(report, "mid.o")->path));
-    const auto mid_view = read_elf(mid_bytes);
+    const auto mid_bytes = psd::test::must(psd::read_binary_file(object_named(report, "mid.obj")->path));
+    const auto mid_view = read_obj(mid_bytes);
     const auto* mid_text = find_section(mid_view, ".text");
     REQUIRE(mid_text != nullptr);
-    CHECK(mid_text->flags == 6U);
     const auto mid_words = section_words(mid_bytes, *mid_text);
     const auto word_at = [&](std::uint32_t address) { return mid_words[(address - kMid) / 4U]; };
     CHECK(word_at(lui_at) == 0x3C020000U);
@@ -929,9 +926,10 @@ TEST_CASE("synthetic program round-trips every relocation form") {
     CHECK(word_at(bc1t_at) == 0x4501FFFFU);
     CHECK(word_at(branch_add_at) == 0x10000001U);
     CHECK(word_at(unpaired_at) == 0x24630000U);
-    const auto mid_rel = section_relocs(mid_bytes, *find_section(mid_view, ".rel.text"));
+    const auto& mid_rel = mid_text->relocs;
     REQUIRE(mid_rel.size() == 19);
-    const std::uint32_t mid_types[] = {4, 5, 6, 7, 7, 10, 4, 5, 5, 6, 10, 10, 10, 10, 10, 10, 10, 10, 6};
+    const std::uint32_t mid_types[] = {0x4A, 0x52, 0x54, 0x1E, 0x1E, 0x1E, 0x4A, 0x52, 0x52, 0x54,
+                                       0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x54};
     for (std::size_t index = 0; index < mid_rel.size(); ++index) {
         CHECK(mid_rel[index].type == mid_types[index]);
     }
@@ -939,41 +937,35 @@ TEST_CASE("synthetic program round-trips every relocation form") {
     CHECK(mid_rel[7].symbol == mid_rel[8].symbol);
     CHECK(mid_rel[8].symbol == mid_rel[9].symbol);
     CHECK(mid_rel[5].symbol == mid_rel[6].symbol);
-    const auto mid_symbols = read_symbols(mid_bytes, mid_view);
-    const auto* mid_symtab = find_section(mid_view, ".symtab");
+    const auto& mid_symbols = mid_view.symbols;
     const auto* local_symbol = find_symbol(mid_symbols, "local_skip");
     const auto* mid_function = find_symbol(mid_symbols, "func_mid");
     const auto* early_import = find_symbol(mid_symbols, "func_early");
     REQUIRE(local_symbol != nullptr);
     REQUIRE(mid_function != nullptr);
     REQUIRE(early_import != nullptr);
-    CHECK((local_symbol->info >> 4U) == 0U);
-    CHECK((mid_function->info & 0x0FU) == 2U);
-    CHECK(mid_function->size == mid_end - kMid);
-    CHECK(early_import->shndx == 0U);
-    CHECK(static_cast<std::uint32_t>(mid_function - mid_symbols.data()) == mid_symtab->info);
-    CHECK(static_cast<std::uint32_t>(local_symbol - mid_symbols.data()) < mid_symtab->info);
-    CHECK(mid_rel[6].symbol == static_cast<std::uint32_t>(early_import - mid_symbols.data()));
+    CHECK(local_symbol->defined);
+    CHECK(mid_function->defined);
+    CHECK_FALSE(early_import->defined);
+    CHECK(local_symbol->index < mid_function->index);
+    CHECK(mid_function->index < early_import->index);
+    CHECK(mid_rel[6].symbol == early_import->index);
 
-    const auto data_bytes = psd::test::must(psd::read_binary_file(object_named(report, "data.o")->path));
-    const auto data_view = read_elf(data_bytes);
+    const auto data_bytes = psd::test::must(psd::read_binary_file(object_named(report, "data.obj")->path));
+    const auto data_view = read_obj(data_bytes);
     const auto* rodata = find_section(data_view, ".rodata");
     const auto* data = find_section(data_view, ".data");
     const auto* bss = find_section(data_view, ".bss");
     REQUIRE(rodata != nullptr);
     REQUIRE(data != nullptr);
     REQUIRE(bss != nullptr);
-    CHECK(rodata->flags == 2U);
-    CHECK(data->flags == 3U);
-    CHECK(bss->type == 8U);
-    CHECK(bss->flags == 3U);
     CHECK(bss->size == 0x10U);
     const auto ro_words = section_words(data_bytes, *rodata);
     CHECK(ro_words[0] == 0x4C4C4548U);
     CHECK(ro_words[2] == 0U);
     CHECK(ro_words[3] == 0xFFFFFFFCU);
     CHECK(ro_words[(kWeakPtr - kBanner) / 4U] == 0U);
-    const auto data_symbols = read_symbols(data_bytes, data_view);
+    const auto& data_symbols = data_view.symbols;
     const auto* banner = find_symbol(data_symbols, "banner");
     const auto* tiny = find_symbol(data_symbols, "tiny");
     const auto* shorts = find_symbol(data_symbols, "shorts");
@@ -986,14 +978,9 @@ TEST_CASE("synthetic program round-trips every relocation form") {
     REQUIRE(rest != nullptr);
     REQUIRE(buffer != nullptr);
     REQUIRE(weak_import != nullptr);
-    CHECK(banner->size == 8U);
-    CHECK(tiny->size == 3U);
-    CHECK(shorts->size == 4U);
-    CHECK(rest->size == 0x14U);
-    CHECK(buffer->size == 0x10U);
-    CHECK(buffer->shndx == bss->index);
-    CHECK(weak_import->shndx == 0U);
-    CHECK((weak_import->info >> 4U) == 2U);
+    CHECK(buffer->section == bss->id);
+    CHECK(buffer->defined);
+    CHECK_FALSE(weak_import->defined);
 
     bool saw_sentinel = false;
     bool saw_pointer_gap = false;
@@ -1002,7 +989,7 @@ TEST_CASE("synthetic program round-trips every relocation form") {
             continue;
         }
         const auto bytes = psd::test::must(psd::read_binary_file(object.path));
-        const auto view = read_elf(bytes);
+        const auto view = read_obj(bytes);
         const auto* text = find_section(view, ".text");
         REQUIRE(text != nullptr);
         const auto text_words = section_words(bytes, *text);
@@ -1012,102 +999,88 @@ TEST_CASE("synthetic program round-trips every relocation form") {
         } else {
             CHECK(text_words[0] == 0U);
             CHECK(text_words[1] == 0x01020304U);
-            const auto* relocations = find_section(view, ".rel.text");
-            REQUIRE(relocations != nullptr);
-            CHECK(section_relocs(bytes, *relocations)[0].type == 2U);
+            REQUIRE_FALSE(text->relocs.empty());
+            CHECK(text->relocs[0].type == 0x10U);
             saw_pointer_gap = true;
         }
     }
     CHECK(saw_sentinel);
     CHECK(saw_pointer_gap);
-
-    std::vector<std::filesystem::path> objects;
-    for (const auto& object : report.objects) {
-        objects.push_back(object.path);
-    }
-    link_if_present(dir,
-                    "SECTIONS {\n"
-                    "  .text 0x80017F00 : { *(.text) }\n"
-                    "  .rodata 0x80018000 : { *(.rodata) }\n"
-                    "  .data 0x80018030 : { *(.data) }\n"
-                    "  .bss 0x80018038 : { *(.bss) }\n"
-                    "  _gp = 0x80018030;\n"
-                    "}\n",
-                    objects, words_to_bytes(words));
+    CHECK(script_text(report.scripts[0]).find("_gp equ $80018030") != std::string::npos);
+    expect_linked(options);
 }
 
 TEST_CASE("synthetic gaps merge when link order puts them together") {
     const auto dir = psd::test::make_temp_dir("delink-gap-merge");
     const std::vector<std::uint32_t> words = {0x11111111U, 0x22222222U, 0x33333333U, 0x44444444U,
                                               0x55555555U, 0x66666666U, 0x77777777U, 0x88888888U};
-    const auto report = must_delink(stage_module(
+    const auto options = stage_module(
         dir, words,
         ".text start:0x80040000 end:0x80040010 kind:code align:4\n"
         ".rodata start:0x80040010 end:0x80040020 kind:rodata align:4\n"
         "src/owned.cpp:\n"
         "    .text start:0x80040000 end:0x80040008\n"
         "    .rodata start:0x80040010 end:0x80040018\n",
-        "", "", 0x80040000U, 0));
+        "", "", 0x80040000U, 0);
+    const auto report = must_delink(options);
     REQUIRE(report.objects.size() == 2);
     CHECK_FALSE(report.objects[0].gap);
     CHECK(report.objects[1].gap);
-    CHECK(report.objects[1].path.filename() == "_psd_gap@main_0.o");
+    CHECK(report.objects[1].path.filename() == "_psd_gap@main_0.obj");
     const auto gap = psd::test::must(psd::read_binary_file(report.objects[1].path));
-    const auto view = read_elf(gap);
+    const auto view = read_obj(gap);
     const auto text = section_words(gap, *find_section(view, ".text"));
     const auto rodata = section_words(gap, *find_section(view, ".rodata"));
     REQUIRE(text.size() == 2);
     REQUIRE(rodata.size() == 2);
     CHECK(text[0] == 0x33333333U);
     CHECK(rodata[1] == 0x88888888U);
-    link_if_present(dir,
-                    "SECTIONS {\n"
-                    "  .text 0x80040000 : { *(.text) }\n"
-                    "  .rodata 0x80040010 : { *(.rodata) }\n"
-                    "}\n",
-                    {report.objects[0].path, report.objects[1].path}, words_to_bytes(words));
+    expect_linked(options);
 }
 
 TEST_CASE("synthetic files link in address order") {
     const auto dir = psd::test::make_temp_dir("delink-order");
     const std::vector<std::uint32_t> words = {0x11111111U, 0x22222222U, 0x33333333U};
-    const auto report = must_delink(stage_module(dir, words,
-                                                 ".text start:0x80010000 end:0x8001000C kind:code align:4\n"
-                                                 "src/c.cpp:\n"
-                                                 "    .text start:0x80010008 end:0x8001000C\n"
-                                                 "src/b.cpp:\n"
-                                                 "    .text start:0x80010004 end:0x80010008\n"
-                                                 "src/a.cpp:\n"
-                                                 "    .text start:0x80010000 end:0x80010004\n",
-                                                 "", "", 0x80010000U, 0));
+    const auto options = stage_module(dir, words,
+                                      ".text start:0x80010000 end:0x8001000C kind:code align:4\n"
+                                      "src/c.cpp:\n"
+                                      "    .text start:0x80010008 end:0x8001000C\n"
+                                      "src/b.cpp:\n"
+                                      "    .text start:0x80010004 end:0x80010008\n"
+                                      "src/a.cpp:\n"
+                                      "    .text start:0x80010000 end:0x80010004\n",
+                                      "", "", 0x80010000U, 0);
+    const auto report = must_delink(options);
     REQUIRE(report.objects.size() == 3);
-    CHECK(report.objects[0].path.filename() == "a.o");
-    CHECK(report.objects[1].path.filename() == "b.o");
-    CHECK(report.objects[2].path.filename() == "c.o");
-    link_if_present(dir, "SECTIONS { .text 0x80010000 : { *(.text) } }\n",
-                    {report.objects[0].path, report.objects[1].path, report.objects[2].path}, words_to_bytes(words));
+    CHECK(report.objects[0].path.filename() == "a.obj");
+    CHECK(report.objects[1].path.filename() == "b.obj");
+    CHECK(report.objects[2].path.filename() == "c.obj");
+    const auto script = script_text(report.scripts[0]);
+    const auto a = script.find("include src/a.obj");
+    const auto b = script.find("include src/b.obj");
+    const auto c = script.find("include src/c.obj");
+    CHECK(a != std::string::npos);
+    CHECK(a < b);
+    CHECK(b < c);
+    expect_linked(options);
 }
 
 TEST_CASE("synthetic full-range addend survives a link") {
     const auto dir = psd::test::make_temp_dir("delink-addend-max");
     const std::vector<std::uint32_t> words = {0x03E00008U, 0x8000FFFFU};
-    const auto report = must_delink(stage_module(dir, words,
-                                                 ".text start:0x80010000 end:0x80010004 kind:code align:4\n"
-                                                 ".data start:0x80010004 end:0x80010008 kind:data align:4\n"
-                                                 "src/a.cpp:\n"
-                                                 "    .text start:0x80010000 end:0x80010004\n"
-                                                 "    .data start:0x80010004 end:0x80010008\n",
-                                                 "func kind:function(size=4) addr:0x80010000\n",
-                                                 "from:0x80010004 kind:word to:0x80010000 module:main add:4294967295\n"));
+    const auto options = stage_module(dir, words,
+                                      ".text start:0x80010000 end:0x80010004 kind:code align:4\n"
+                                      ".data start:0x80010004 end:0x80010008 kind:data align:4\n"
+                                      "src/a.cpp:\n"
+                                      "    .text start:0x80010000 end:0x80010004\n"
+                                      "    .data start:0x80010004 end:0x80010008\n",
+                                      "func kind:function(size=4) addr:0x80010000\n",
+                                      "from:0x80010004 kind:word to:0x80010000 module:main add:4294967295\n");
+    const auto report = must_delink(options);
     const auto bytes = psd::test::must(psd::read_binary_file(report.objects[0].path));
-    const auto view = read_elf(bytes);
+    const auto view = read_obj(bytes);
     CHECK(section_words(bytes, *find_section(view, ".data"))[0] == 0xFFFFFFFFU);
-    link_if_present(dir,
-                    "SECTIONS {\n"
-                    "  .text 0x80010000 : { *(.text) }\n"
-                    "  .data 0x80010004 : { *(.data) }\n"
-                    "}\n",
-                    {report.objects[0].path}, words_to_bytes(words));
+    expect_linked(options);
 }
 
 TEST_CASE("synthetic base and gp overrides replace the executable header") {
@@ -1120,7 +1093,7 @@ TEST_CASE("synthetic base and gp overrides replace the executable header") {
     shifted.modules[0].base = 0x80020000U;
     const auto moved = must_delink(shifted);
     const auto moved_bytes = psd::test::must(psd::read_binary_file(moved.objects[0].path));
-    CHECK(section_words(moved_bytes, *find_section(read_elf(moved_bytes), ".text"))[0] == 0x11223344U);
+    CHECK(section_words(moved_bytes, *find_section(read_obj(moved_bytes), ".text"))[0] == 0x11223344U);
 
     auto too_low = shifted;
     too_low.output = dir / "low";
@@ -1140,7 +1113,7 @@ TEST_CASE("synthetic base and gp overrides replace the executable header") {
     matched.modules[0].gp = 0x80010010U;
     const auto patched = must_delink(matched);
     const auto patched_bytes = psd::test::must(psd::read_binary_file(patched.objects[0].path));
-    CHECK(section_words(patched_bytes, *find_section(read_elf(patched_bytes), ".text"))[0] == 0x8F820000U);
+    CHECK(section_words(patched_bytes, *find_section(read_obj(patched_bytes), ".text"))[0] == 0x8F820000U);
 }
 
 TEST_CASE("synthetic text rejects malformed modules and relocations") {
@@ -1433,7 +1406,7 @@ TEST_CASE("synthetic config accepts integer addresses and writes nothing after a
     options.modules.push_back(std::move(main_module));
     options.modules.push_back(std::move(other_module));
     check_error(options, "defines foo");
-    CHECK_FALSE(std::filesystem::exists(dir / "out" / "src" / "main.o"));
+    CHECK_FALSE(std::filesystem::exists(dir / "out" / "src" / "main.obj"));
 
     options.modules[0].symbols = dir / "no-foo.txt";
     write_text(dir / "no-foo.txt", "");
