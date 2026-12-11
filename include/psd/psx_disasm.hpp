@@ -57,8 +57,8 @@ struct PsxData {
                                                         std::span<const PsxFunction> functions);
 
 // Write header.s, rodata.s, text.s, data.s, executable.ld, functions.txt, and
-// data.txt. Assembling the assembly with a little-endian MIPS assembler
-// reproduces the executable bytes. Each list line is address, size, name.
+// data.txt. The listing does not target one assembler. Each list line is
+// address, size, name.
 [[nodiscard]] Result<PsxCodeLayout> write_psx_disassembly(const std::filesystem::path& directory,
                                                          std::span<const std::uint8_t> exe);
 

@@ -395,7 +395,24 @@ TEST_CASE("psd exe delink writes one object and rejects a mixed command") {
         throw std::runtime_error(result.output);
     }
     CHECK(result.output.find("main: 1 object(s)") != std::string::npos);
-    CHECK(std::filesystem::exists(dir / "out" / "src" / "nop.o"));
+    CHECK(std::filesystem::exists(dir / "out" / "src" / "nop.obj"));
+    CHECK(std::filesystem::exists(dir / "out" / "main.lnk"));
+    CHECK(result.output.find("main.lnk") != std::string::npos);
+
+    const auto checked = run_psd({L"exe", L"check", exe_path.wstring(), L"--delinks", delinks.wstring(), L"--symbols",
+                                  symbols.wstring(), L"--relocs", relocs.wstring()});
+    if (checked.output.find("was not found") != std::string::npos) {
+        CHECK(checked.code == 1);
+    } else {
+        if (checked.code != 0) {
+            throw std::runtime_error(checked.output);
+        }
+        CHECK(checked.output.find("match main 4") != std::string::npos);
+    }
+    const auto mixed_check = run_psd({L"exe", L"check", L"-a", (dir / "asm").wstring(), L"--delinks", delinks.wstring()});
+    CHECK(mixed_check.code == 2);
+    const auto bare_check = run_psd({L"exe", L"check"});
+    CHECK(bare_check.code == 2);
 
     const auto mixed = run_psd({L"exe", L"delink", L"-c", (dir / "missing.json").wstring(), L"--name", L"main"});
     CHECK(mixed.code == 2);
@@ -433,7 +450,7 @@ TEST_CASE("psd exe delink accepts a raw image and a config output override") {
         throw std::runtime_error(result.output);
     }
     CHECK(result.output.find("ovl: 1 object(s)") != std::string::npos);
-    CHECK(std::filesystem::exists(dir / "out" / "src" / "ovl.o"));
+    CHECK(std::filesystem::exists(dir / "out" / "src" / "ovl.obj"));
 
     const auto bad_base = run_psd({L"exe", L"delink", raw_path.wstring(), L"-o", (dir / "out").wstring(), L"--base", L"zz",
                                    L"--delinks", delinks_path.wstring(), L"--symbols", symbols_path.wstring(), L"--relocs",
@@ -450,6 +467,18 @@ TEST_CASE("psd exe delink accepts a raw image and a config output override") {
     if (overridden.code != 0) {
         throw std::runtime_error(overridden.output);
     }
-    CHECK(std::filesystem::exists(dir / "override" / "src" / "ovl.o"));
-    CHECK_FALSE(std::filesystem::exists(dir / "inside" / "src" / "ovl.o"));
+    CHECK(std::filesystem::exists(dir / "override" / "src" / "ovl.obj"));
+    CHECK(std::filesystem::exists(dir / "override" / "main.lnk"));
+    CHECK_FALSE(std::filesystem::exists(dir / "inside" / "src" / "ovl.obj"));
+
+    const auto checked = run_psd({L"exe", L"check", L"-c", (dir / "config.json").wstring()});
+    if (checked.output.find("was not found") != std::string::npos) {
+        CHECK(checked.code == 1);
+    } else {
+        if (checked.code != 0) {
+            throw std::runtime_error(checked.output);
+        }
+        CHECK(checked.output.find("match main 4") != std::string::npos);
+    }
+    CHECK_FALSE(std::filesystem::exists(dir / "inside" / "src" / "ovl.obj"));
 }
