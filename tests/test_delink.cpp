@@ -1467,3 +1467,28 @@ TEST_CASE("synthetic config accepts integer addresses and writes nothing after a
     options.modules[1].symbols = dir / "gp_symbols.txt";
     check_error(options, "out of range of gp");
 }
+
+TEST_CASE("branch relocation names the section that contains it") {
+    const auto dir = psd::test::make_temp_dir("delink-branch-section");
+    const auto options = stage_module(
+        dir, {0x10000001U, 0, 0x03E00008U},
+        ".mine start:0x80010000 end:0x80010008 kind:code align:4\n"
+        ".text start:0x80010008 end:0x8001000C kind:code align:4\n"
+        "src/a.cpp:\n"
+        "    .mine start:0x80010000 end:0x80010008\n"
+        "    .text start:0x80010008 end:0x8001000C\n",
+        "dest kind:function(size=4) addr:0x80010008\n",
+        "from:0x80010000 kind:branch to:0x80010008 module:main\n");
+    const auto report = must_delink(options);
+    REQUIRE(report.objects.size() == 1);
+    const auto bytes = psd::test::must(psd::read_binary_file(report.objects[0].path));
+    bool saw = false;
+    for (std::size_t index = 0; index + 3U < bytes.size(); ++index) {
+        if (bytes[index] == 0x2EU && bytes[index + 1U] == 0x2CU && bytes[index + 2U] == 0x04U) {
+            CHECK(bytes[index + 3U] == 9U);
+            saw = true;
+        }
+    }
+    CHECK(saw);
+    expect_linked(options);
+}

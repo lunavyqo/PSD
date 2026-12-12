@@ -1452,7 +1452,7 @@ Result<void> append_psyq_addend(std::vector<std::uint8_t>& out, std::int64_t add
 }
 
 Result<void> append_psyq_reloc(std::vector<std::uint8_t>& out, const ElfReloc& reloc, std::uint32_t chunk_offset,
-                               std::uint32_t symbol_index, std::optional<std::uint32_t> gp) {
+                               std::uint32_t symbol_index, std::optional<std::uint32_t> gp, int section_id) {
     if (chunk_offset > 0xFFFFU || symbol_index > 0xFFFFU) {
         return Error{"relocation does not fit in a PSYQ object"};
     }
@@ -1491,13 +1491,18 @@ Result<void> append_psyq_reloc(std::vector<std::uint8_t>& out, const ElfReloc& r
             return Error{"branch relocation is too close to the end of its section"};
         }
         // Low 16 of (symbol + addend - (section address + offset + 4)) / 4.
+        // The section id is the section that contains the branch. .text is 2;
+        // a custom section is not.
+        if (section_id < 1 || section_id > 255) {
+            return Error{"internal delink error: branch relocation has no section"};
+        }
         out.push_back(0x32);
         out.push_back(0x00);
         append_u32(out, 4U);
         out.push_back(0x2E);
         out.push_back(0x2C);
         out.push_back(0x04);
-        out.push_back(0x02);
+        out.push_back(static_cast<std::uint8_t>(section_id));
         out.push_back(0x00);
         out.push_back(0x00);
         append_u32(out, reloc.offset + 4U);
@@ -1626,7 +1631,7 @@ Result<std::vector<std::uint8_t>> build_psyq(const std::vector<ElfSection>& sect
                     return Error{"internal delink error: relocation symbol is out of range"};
                 }
                 const auto symbol_index = first_symbol + reloc->symbol;
-                const auto written = append_psyq_reloc(out, *reloc, reloc->offset - begin, symbol_index, gp);
+                const auto written = append_psyq_reloc(out, *reloc, reloc->offset - begin, symbol_index, gp, id);
                 if (!written) {
                     return written.error();
                 }
