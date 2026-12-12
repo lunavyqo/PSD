@@ -83,8 +83,12 @@ bool is_mz(const std::filesystem::path& path) {
 struct ToolConfig {
     std::string toolchain;
     std::filesystem::path psyq;
+    std::filesystem::path psyq40;
+    std::filesystem::path dosbox;
     std::filesystem::path gnu;
 };
+
+enum class Toolchain { Gnu, PsyqDos, Psyq40 };
 
 Result<std::filesystem::path> executable_path() {
 #ifdef _WIN32
@@ -165,32 +169,93 @@ Result<ToolConfig> load_tool_config() {
             return Error{"toolchain in psd.json must be a string"};
         }
         config.toolchain = json.at("toolchain").get<std::string>();
-        if (config.toolchain != "psyq" && config.toolchain != "gnu") {
-            return Error{"toolchain in psd.json must be psyq or gnu"};
+        if (config.toolchain != "psyq" && config.toolchain != "psyq40" && config.toolchain != "gnu") {
+            return Error{"toolchain in psd.json must be psyq, psyq40, or gnu"};
         }
     }
     const auto psyq = directory_field(json, "psyq");
     if (!psyq) {
         return psyq.error();
     }
+    const auto psyq40 = directory_field(json, "psyq40");
+    if (!psyq40) {
+        return psyq40.error();
+    }
+    const auto dosbox = directory_field(json, "dosbox");
+    if (!dosbox) {
+        return dosbox.error();
+    }
     const auto gnu = directory_field(json, "gnu");
     if (!gnu) {
         return gnu.error();
     }
     config.psyq = psyq.value();
+    config.psyq40 = psyq40.value();
+    config.dosbox = dosbox.value();
     config.gnu = gnu.value();
     return config;
 }
 
-Result<std::filesystem::path> find_psyq_tool(const char* const* relatives, const char* display) {
+Result<Toolchain> selected_toolchain(const ToolConfig& config) {
+    if (config.toolchain == "gnu") {
+        return Toolchain::Gnu;
+    }
+    if (config.toolchain == "psyq") {
+        return Toolchain::PsyqDos;
+    }
+    if (config.toolchain == "psyq40") {
+        return Toolchain::Psyq40;
+    }
+    const int chosen = (config.psyq.empty() ? 0 : 1) + (config.psyq40.empty() ? 0 : 1) + (config.gnu.empty() ? 0 : 1);
+    if (chosen > 1) {
+        return Error{"toolchain in psd.json must be psyq, psyq40, or gnu"};
+    }
+    if (!config.psyq.empty()) {
+        return Toolchain::PsyqDos;
+    }
+    if (!config.psyq40.empty()) {
+        return Toolchain::Psyq40;
+    }
+    if (!config.gnu.empty()) {
+        return Toolchain::Gnu;
+    }
+    return Error{"an assembler was not found. Set psyq, psyq40, or gnu in psd.json."};
+}
+
+Result<std::filesystem::path> psyq_directory() {
     const auto config = load_tool_config();
     if (!config) {
         return config.error();
     }
-    if (config.value().psyq.empty()) {
-        return Error{std::string(display) + " was not found. Set psyq in psd.json to the directory that contains it."};
+    const auto which = selected_toolchain(config.value());
+    if (!which) {
+        return which.error();
     }
-    const auto root = config.value().psyq;
+    if (which.value() == Toolchain::Psyq40) {
+        if (config.value().psyq40.empty()) {
+            return Error{"psyq40"};
+        }
+        return config.value().psyq40;
+    }
+    if (which.value() == Toolchain::PsyqDos) {
+        if (config.value().psyq.empty()) {
+            return Error{"psyq"};
+        }
+        return config.value().psyq;
+    }
+    return Error{"psyq"};
+}
+
+Result<std::filesystem::path> find_psyq_tool(const char* const* relatives, const char* display) {
+    const auto root_result = psyq_directory();
+    if (!root_result) {
+        if (root_result.message() == "psyq" || root_result.message() == "psyq40") {
+            return Error{std::string(display) + " was not found. Set " + root_result.message() +
+                         " in psd.json to the directory that contains it."};
+        }
+        return root_result.error();
+    }
+    const auto root = root_result.value();
     std::error_code error;
     for (const char* const* relative = relatives; *relative != nullptr; ++relative) {
         const auto candidate = root / *relative;
@@ -198,8 +263,16 @@ Result<std::filesystem::path> find_psyq_tool(const char* const* relatives, const
             return candidate;
         }
     }
-    return Error{std::string(display) + " was not found in " + path_to_utf8(root) +
-                 ". Set psyq in psd.json to the directory that contains it."};
+    const char* key = "psyq";
+    const auto config = load_tool_config();
+    if (config) {
+        const auto which = selected_toolchain(config.value());
+        if (which && which.value() == Toolchain::Psyq40) {
+            key = "psyq40";
+        }
+    }
+    return Error{std::string(display) + " was not found in " + path_to_utf8(root) + ". Set " + key +
+                 " in psd.json to the directory that contains it."};
 }
 
 Result<std::filesystem::path> find_psylink() {
@@ -860,8 +933,92 @@ std::string dollar_hex(std::uint32_t value) {
     return text;
 }
 
+std::string with_log(std::string_view failure, const std::filesystem::path& log_path) {
+    std::string detail(failure);
+    const auto logged = read_binary_file(log_path);
+    if (logged.ok() && !logged.value().empty()) {
+        const auto& bytes = logged.value();
+        constexpr std::size_t limit = 8000;
+        const auto begin = bytes.size() > limit ? bytes.size() - limit : 0U;
+        detail.push_back('\n');
+        detail.append(reinterpret_cast<const char*>(bytes.data() + begin), bytes.size() - begin);
+    }
+    return detail;
+}
+
+Result<void> run_dos_psyq(const ToolConfig& config, const std::filesystem::path& exe, const std::filesystem::path& directory,
+                          std::string_view arguments, const std::filesystem::path& log_path, std::string_view failure) {
+    std::error_code error;
+    if (config.dosbox.empty() || !std::filesystem::is_regular_file(config.dosbox, error)) {
+        return Error{"dosbox was not found. Set dosbox in psd.json to the DOS emulator executable."};
+    }
+    const auto bat_path = directory / "psdrun.bat";
+    const auto conf_path = directory / "psdrun.conf";
+    const auto err_path = directory / "psd.err";
+    std::filesystem::remove(log_path, error);
+    std::filesystem::remove(err_path, error);
+    {
+        std::ofstream bat(bat_path, std::ios::binary);
+        if (!bat) {
+            return Error{"could not write the DOS batch file"};
+        }
+        bat << "@echo off\r\n"
+            << "if exist psd.err del psd.err\r\n"
+            << "p:\\" << exe.filename().string() << ' ' << arguments << " > " << log_path.filename().string() << "\r\n"
+            << "if errorlevel 1 echo fail> psd.err\r\n";
+    }
+    {
+        std::ofstream conf(conf_path, std::ios::binary);
+        if (!conf) {
+            return Error{"could not write the DOS emulator config"};
+        }
+        conf << "[sdl]\r\nfullscreen=false\r\nautolock=false\r\noutput=surface\r\n\r\n"
+             << "[dosbox]\r\nstartup_verbosity=quiet\r\n\r\n"
+             << "[dos]\r\nver=7.1\r\nlfn=true\r\n\r\n"
+             << "[autoexec]\r\n"
+             << "mount c \"" << directory.string() << "\"\r\n"
+             << "mount p \"" << exe.parent_path().string() << "\"\r\n"
+             << "c:\r\n"
+             << "call psdrun.bat\r\n"
+             << "exit\r\n";
+    }
+    auto command = std::string("cd ") +
+#ifdef _WIN32
+                   "/d " +
+#endif
+                   command_quote(directory.string()) + " && " + command_quote(config.dosbox.string()) +
+                   " -noconfig -conf " + command_quote(conf_path.filename().string()) + " > " +
+                   command_quote("dosbox.log") + " 2>&1";
+    const auto dosbox_log = directory / "dosbox.log";
+    if (std::system(command.c_str()) != 0) {
+        return Error{with_log(failure, dosbox_log) + "\nthe DOS emulator failed"};
+    }
+    if (!std::filesystem::is_regular_file(log_path, error)) {
+        return Error{std::string(failure) + "\nthe DOS emulator produced no output"};
+    }
+    const auto logged = read_binary_file(log_path);
+    const auto text = logged.ok() ? std::string(logged.value().begin(), logged.value().end()) : std::string{};
+    const auto clean = text.find("\n0 error(s)") != std::string::npos || text.rfind("0 error(s)", 0) == 0;
+    if (!clean || text.find("completed") == std::string::npos || text.find("Error") != std::string::npos ||
+        text.find("Warning") != std::string::npos) {
+        return Error{with_log(failure, log_path)};
+    }
+    return {};
+}
+
 Result<void> run_psyq(const std::filesystem::path& exe, const std::filesystem::path& directory, std::string_view arguments,
                       const std::filesystem::path& log_path, std::string_view failure) {
+    const auto config = load_tool_config();
+    if (!config) {
+        return config.error();
+    }
+    const auto which = selected_toolchain(config.value());
+    if (!which) {
+        return which.error();
+    }
+    if (which.value() == Toolchain::PsyqDos) {
+        return run_dos_psyq(config.value(), exe, directory, arguments, log_path, failure);
+    }
     std::error_code error;
     std::filesystem::remove(log_path, error);
     std::string prefix;
@@ -877,16 +1034,7 @@ Result<void> run_psyq(const std::filesystem::path& exe, const std::filesystem::p
                          command_quote(directory.string()) + " && " + prefix + command_quote(exe.string()) + " " +
                          std::string(arguments) + " > " + command_quote(log_path.filename().string()) + " 2>&1";
     if (std::system(command.c_str()) != 0) {
-        std::string detail(failure);
-        const auto logged = read_binary_file(log_path);
-        if (logged.ok() && !logged.value().empty()) {
-            const auto& bytes = logged.value();
-            constexpr std::size_t limit = 8000;
-            const auto begin = bytes.size() > limit ? bytes.size() - limit : 0U;
-            detail.push_back('\n');
-            detail.append(reinterpret_cast<const char*>(bytes.data() + begin), bytes.size() - begin);
-        }
-        return Error{detail};
+        return Error{with_log(failure, log_path)};
     }
     return {};
 }
@@ -1289,17 +1437,14 @@ Result<PsxCheck> check_psx_assembly(const std::filesystem::path& assembly, std::
     if (!config) {
         return config.error();
     }
-    const auto& tools = config.value();
-    if (tools.toolchain == "gnu") {
+    const auto which = selected_toolchain(config.value());
+    if (!which) {
+        return which.error();
+    }
+    if (which.value() == Toolchain::Gnu) {
         return check_with_gnu(assembly, executable);
     }
-    if (tools.toolchain == "psyq" || !tools.psyq.empty()) {
-        return check_with_psyq(assembly, executable);
-    }
-    if (!tools.gnu.empty()) {
-        return check_with_gnu(assembly, executable);
-    }
-    return Error{"an assembler was not found. Set psyq or gnu in psd.json."};
+    return check_with_psyq(assembly, executable);
 }
 
 }  // namespace psd
