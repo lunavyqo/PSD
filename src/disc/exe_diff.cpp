@@ -488,6 +488,11 @@ Result<std::pair<std::uint32_t, std::uint32_t>> symbol_span(const PsyqObject& ob
         if (!other.defined || other.section_id != symbol.section_id || other.value <= symbol.value || other.value >= end) {
             continue;
         }
+        // A global function continues through ASPSX local labels ($L2, LM2).
+        // The next global symbol, or a local symbol's own range, still ends here.
+        if (other.local && !symbol.local) {
+            continue;
+        }
         end = other.value;
     }
     return std::pair<std::uint32_t, std::uint32_t>{symbol.value, end};

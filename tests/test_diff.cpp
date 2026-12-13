@@ -54,6 +54,7 @@ struct EncodedSymbol {
     std::uint32_t value = 0;
     int section = 2;
     bool defined = true;
+    bool local = false;
 };
 
 void append_addend(std::vector<std::uint8_t>& out, std::int64_t addend) {
@@ -121,6 +122,13 @@ std::vector<std::uint8_t> encode_object(const std::vector<EncodedSection>& secti
         if (!symbol.defined) {
             out.push_back(0x0E);
             append_u16(out, symbol.index);
+            append_name(out, symbol.name);
+            continue;
+        }
+        if (symbol.local) {
+            out.push_back(0x12);
+            append_u16(out, static_cast<std::uint16_t>(symbol.section));
+            append_u32(out, symbol.value);
             append_name(out, symbol.name);
             continue;
         }
@@ -296,10 +304,10 @@ TEST_CASE("psyq parser accepts ASPSX section relocations and debug records") {
     bool found_local = false;
     bool found_common = false;
     for (const auto& symbol : object.symbols) {
-        if (symbol.name == "static_func" && symbol.defined && symbol.value == 0U) {
+        if (symbol.name == "static_func" && symbol.defined && symbol.local && symbol.value == 0U) {
             found_local = true;
         }
-        if (symbol.name == "common_sym" && symbol.defined) {
+        if (symbol.name == "common_sym" && symbol.defined && !symbol.local) {
             found_common = true;
         }
     }
@@ -312,6 +320,33 @@ TEST_CASE("psyq parser accepts ASPSX section relocations and debug records") {
     const auto unknown = psd::parse_psyq_object(bytes);
     REQUIRE_FALSE(unknown.ok());
     CHECK(unknown.message().find("FF") != std::string::npos);
+}
+
+TEST_CASE("symbol diff continues through an internal branch label") {
+    EncodedSymbol func;
+    func.index = 1;
+    func.name = "func";
+    func.value = 0;
+    EncodedSymbol first;
+    first.name = "$L2";
+    first.value = 4;
+    first.local = true;
+    EncodedSymbol second;
+    second.name = "LM2";
+    second.value = 8;
+    second.local = true;
+    EncodedSymbol next;
+    next.index = 2;
+    next.name = "next";
+    next.value = 12;
+    const auto bytes = encode_object({text_section({0x00000000U, 0x10000001U, 0x00000000U, 0x03E00008U})},
+                                      {func, first, second, next});
+    const auto scoped = diff_objects(bytes, bytes, "func");
+    CHECK(scoped.match);
+    CHECK(scoped.total == 3);
+    const auto whole = diff_objects(bytes, bytes);
+    CHECK(whole.match);
+    CHECK(whole.total == 4);
 }
 
 TEST_CASE("object diff reports exact matches, edits, and relocation-only changes") {

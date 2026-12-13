@@ -564,6 +564,7 @@ Result<PsyqObject> parse_psyq_object(std::span<const std::uint8_t> bytes) {
             symbol.value = value;
             symbol.section_id = section_id;
             symbol.defined = true;
+            symbol.local = true;
             object.symbols.push_back(std::move(symbol));
             continue;
         }
