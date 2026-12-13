@@ -27,6 +27,8 @@ struct PsyqSymbol {
     std::uint32_t value = 0;
     int section_id = -1;
     bool defined = false;
+    // ASPSX 0x12 / 0x28 names, including internal branch labels such as $L2.
+    bool local = false;
 };
 
 struct PsyqSection {
