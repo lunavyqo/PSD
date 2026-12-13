@@ -78,6 +78,12 @@ TEST_CASE("psd.json stores named psyq compiler profiles") {
     CHECK(contains_arg(plan, "CPPPSX.EXE"));
     CHECK(contains_arg(plan, "CC1PSX.EXE"));
     CHECK(contains_arg(plan, "ASPSX.EXE"));
+    CHECK(contains_arg(plan, "src.c"));
+    CHECK_FALSE(contains_arg(plan, "main.c"));
+    input.source = dir / "func_8002C43C.c";
+    const auto long_name = psd::test::must(psd::plan_compile(psyq35, input));
+    CHECK(contains_arg(long_name, "src.c"));
+    CHECK_FALSE(contains_arg(long_name, "func_8002C43C.c"));
 }
 
 TEST_CASE("build manifests reject unknown optimization and remember source names") {
@@ -193,7 +199,14 @@ TEST_CASE("compile cache rebuilds when content changes and skips a timestamp tou
                "// #include \"nope.h\"\n"
                "/* #include \"nope2.h\" */\n"
                "const char* text = \"#include \\\"nope3.h\\\"\";\n"
-               "#include \"nested.h\"\n");
+               "#if 0\n"
+               "#include \"missing_if0.h\"\n"
+               "#endif\n"
+               "#ifdef NOT_A_DEFINE\n"
+               "#include \"missing_ifdef.h\"\n"
+               "#else\n"
+               "#include \"nested.h\"\n"
+               "#endif\n");
     const auto output = dir / "main.obj";
     write_text(output, "obj");
     psd::CompileCacheQuery query;

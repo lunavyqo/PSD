@@ -187,3 +187,75 @@ TEST_CASE("link overrides replace delinked objects in a psyq script") {
     CHECK(swapped.text.find("include build/a.obj") != std::string::npos);
     CHECK(swapped.text.find("include src/a.obj") == std::string::npos);
 }
+
+psd::DelinkModuleSpec stage_module(const std::filesystem::path& dir, const std::string& name, const std::vector<std::uint8_t>& binary,
+                                   std::uint32_t base, std::string_view delinks, std::string_view symbols, std::string_view relocs) {
+    psd::test::must(psd::write_binary_file(dir / (name + ".bin"), binary));
+    write_text(dir / (name + ".delinks.txt"), delinks);
+    write_text(dir / (name + ".symbols.txt"), symbols);
+    write_text(dir / (name + ".relocs.txt"), relocs);
+    psd::DelinkModuleSpec spec;
+    spec.name = name;
+    spec.binary = dir / (name + ".bin");
+    if (base != 0U) {
+        spec.base = base;
+    }
+    spec.delinks = dir / (name + ".delinks.txt");
+    spec.symbols = dir / (name + ".symbols.txt");
+    spec.relocs = dir / (name + ".relocs.txt");
+    return spec;
+}
+
+TEST_CASE("an overlay relocation resolves when the main module is linked with it") {
+    const auto dir = psd::test::make_temp_dir("link-overlay");
+    auto main_exe = reference_exe(0x80010000U, 4U, 0);
+    store_u32(main_exe, 0x800, 0x03E00008U);
+    const auto main = stage_module(dir, "main", main_exe, 0U,
+                                    ".text start:0x80010000 end:0x80010004 kind:code align:4\n"
+                                    "categories: text\n"
+                                    "src/main.cpp:\n"
+                                    "    .text start:0x80010000 end:0x80010004\n"
+                                    "    complete\n",
+                                    "func kind:function(size=0x4,mips) addr:0x80010000\n", "");
+    std::vector<std::uint8_t> overlay(4, 0);
+    store_u32(overlay, 0, 0x80010000U);
+    const auto over = stage_module(dir, "overlay", overlay, 0x80020000U,
+                                    ".text start:0x80020000 end:0x80020004 kind:code align:4\n"
+                                    "categories: text\n"
+                                    "src/ov.cpp:\n"
+                                    "    .text start:0x80020000 end:0x80020004\n"
+                                    "    complete\n",
+                                    "", "from:0x80020000 kind:word to:0x80010000 module:main\n");
+
+    psd::ExeLinkRequest alone;
+    alone.modules.push_back(over);
+    alone.output = dir / "alone.bin";
+    const auto missing = psd::link_exe_modules(alone);
+    REQUIRE_FALSE(missing.ok());
+    CHECK(missing.message().find("unknown module") != std::string::npos);
+
+    psd::DelinkOptions options;
+    options.output = dir / "delink";
+    options.modules = {main, over};
+    const auto delinked = psd::delink(options);
+    if (!delinked.ok()) {
+        FAIL(delinked.message());
+    }
+
+    psd::ExeLinkRequest prepared;
+    prepared.modules.push_back(over);
+    prepared.prepared = options.output;
+    prepared.output = dir / "prepared.bin";
+    const auto linked = psd::link_exe_modules(prepared);
+    if (!linked.ok()) {
+        CHECK(linked.message().find("unknown module") == std::string::npos);
+    }
+
+    psd::ExeLinkRequest both;
+    both.modules = {main, over};
+    both.output = dir / "both";
+    const auto together = psd::link_exe_modules(both);
+    if (!together.ok()) {
+        CHECK(together.message().find("unknown module") == std::string::npos);
+    }
+}

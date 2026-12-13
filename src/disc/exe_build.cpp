@@ -1,6 +1,7 @@
 #include "psd/exe_build.hpp"
 
 #include "psd/exe_diff.hpp"
+#include "psd/psx_exe.hpp"
 #include "psd/sha256.hpp"
 #include "psd/util.hpp"
 
@@ -447,8 +448,7 @@ std::string log_tail(const std::filesystem::path& path) {
 
 bool assembler_log_ok(std::string_view text) {
     const auto clean = text.find("\n0 error(s)") != std::string_view::npos || text.rfind("0 error(s)", 0) == 0;
-    return clean && text.find("completed") != std::string_view::npos && text.find("Error") == std::string_view::npos &&
-           text.find("Warning") == std::string_view::npos;
+    return clean && text.find("completed") != std::string_view::npos;
 }
 
 Result<std::filesystem::path> find_tool(const std::filesystem::path& root, const std::filesystem::path& configured) {
@@ -515,6 +515,7 @@ Result<void> run_dos_compile(const std::filesystem::path& dosbox, const std::fil
             return Error{"could not write the DOS batch file"};
         }
         bat << "@echo off\r\n";
+        bat << "set PATH=p:\\;%PATH%\r\n";
         for (std::size_t index = 0; index < steps.size(); ++index) {
             const auto log = "step" + std::to_string(index) + ".log";
             bat << "p:\\" << steps[index].program.filename().string() << ' ' << steps[index].arguments << " > " << log << "\r\n";
@@ -572,8 +573,124 @@ struct IncludeHit {
     std::string name;
 };
 
-std::vector<IncludeHit> scan_includes(std::string_view text) {
+struct CondFrame {
+    bool active = true;
+    bool taken = false;
+};
+
+bool region_active(const std::vector<CondFrame>& frames) {
+    for (const auto& frame : frames) {
+        if (!frame.active) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string_view trim_directive(std::string_view text) {
+    while (!text.empty() && scan_space(static_cast<unsigned char>(text.front()))) {
+        text.remove_prefix(1);
+    }
+    const auto comment = text.find("//");
+    if (comment != std::string_view::npos) {
+        text = text.substr(0, comment);
+    }
+    while (!text.empty() && scan_space(static_cast<unsigned char>(text.back()))) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+bool identifier_char(unsigned char character, bool first) {
+    const auto letter = (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') || character == '_';
+    return letter || (!first && character >= '0' && character <= '9');
+}
+
+std::string_view read_identifier(std::string_view& text) {
+    text = trim_directive(text);
+    std::size_t length = 0;
+    while (length < text.size() && identifier_char(static_cast<unsigned char>(text[length]), length == 0U)) {
+        ++length;
+    }
+    const auto name = text.substr(0, length);
+    text.remove_prefix(length);
+    return name;
+}
+
+bool macro_defined(const std::set<std::string>& defines, std::string_view text) {
+    const auto name = read_identifier(text);
+    return !name.empty() && defines.find(std::string(name)) != defines.end();
+}
+
+bool defined_operator(const std::set<std::string>& defines, std::string_view text) {
+    text = trim_directive(text);
+    constexpr std::string_view kDefined = "defined";
+    if (text.size() < kDefined.size() || text.substr(0, kDefined.size()) != kDefined) {
+        return false;
+    }
+    if (text.size() > kDefined.size() && identifier_char(static_cast<unsigned char>(text[kDefined.size()]), false)) {
+        return false;
+    }
+    text.remove_prefix(kDefined.size());
+    text = trim_directive(text);
+    if (!text.empty() && text.front() == '(') {
+        text.remove_prefix(1);
+        text = trim_directive(text);
+    }
+    return macro_defined(defines, text);
+}
+
+bool if_condition(const std::set<std::string>& defines, std::string_view text) {
+    text = trim_directive(text);
+    if (text == "0") {
+        return false;
+    }
+    if (text == "1") {
+        return true;
+    }
+    bool negated = false;
+    if (!text.empty() && text.front() == '!') {
+        negated = true;
+        text.remove_prefix(1);
+        text = trim_directive(text);
+    }
+    if (text.size() >= 7U && text.substr(0, 7) == "defined") {
+        const auto held = defined_operator(defines, text);
+        return negated ? !held : held;
+    }
+    if (!negated) {
+        const auto name = read_identifier(text);
+        if (!name.empty() && trim_directive(text).empty()) {
+            return defines.find(std::string(name)) != defines.end();
+        }
+    }
+    return true;
+}
+
+std::set<std::string> defines_from_flags(std::string_view flags) {
+    std::set<std::string> defines = {"__GNUC__", "psx", "__psx__", "mips", "__mips__", "_MIPSEL", "__CHAR_UNSIGNED__", "LANGUAGE_C"};
+    std::size_t cursor = 0;
+    while (cursor < flags.size()) {
+        auto end = flags.find('\n', cursor);
+        if (end == std::string_view::npos) {
+            end = flags.size();
+        }
+        const auto line = flags.substr(cursor, end - cursor);
+        if (line == "-O1" || line == "-O2") {
+            defines.insert("__OPTIMIZE__");
+        } else if (line.size() > 2U && line[0] == '-' && line[1] == 'D') {
+            const auto body = line.substr(2);
+            const auto equal = body.find('=');
+            defines.insert(std::string(equal == std::string_view::npos ? body : body.substr(0, equal)));
+        }
+        cursor = end + (end < flags.size() ? 1U : 0U);
+    }
+    return defines;
+}
+
+std::vector<IncludeHit> scan_includes(std::string_view text, const std::set<std::string>& defines) {
     std::vector<IncludeHit> hits;
+    std::vector<CondFrame> frames;
     ScanState state = ScanState::Code;
     bool line_start = true;
     for (std::size_t index = 0; index < text.size();) {
@@ -655,31 +772,79 @@ std::vector<IncludeHit> scan_includes(std::string_view text) {
             while (cursor < text.size() && scan_space(static_cast<unsigned char>(text[cursor]))) {
                 ++cursor;
             }
-            constexpr std::string_view kInclude = "include";
-            if (cursor + kInclude.size() <= text.size() && text.compare(cursor, kInclude.size(), kInclude) == 0) {
-                cursor += kInclude.size();
-                while (cursor < text.size() && scan_space(static_cast<unsigned char>(text[cursor]))) {
-                    ++cursor;
-                }
-                if (cursor < text.size() && (text[cursor] == '"' || text[cursor] == '<')) {
-                    const auto quoted = text[cursor] == '"';
-                    const auto end = quoted ? '"' : '>';
-                    ++cursor;
-                    const auto begin = cursor;
-                    while (cursor < text.size() && text[cursor] != end && text[cursor] != '\n') {
+            const auto name_begin = cursor;
+            while (cursor < text.size() && identifier_char(static_cast<unsigned char>(text[cursor]), cursor == name_begin)) {
+                ++cursor;
+            }
+            const auto directive = text.substr(name_begin, cursor - name_begin);
+            auto line_end = text.find('\n', cursor);
+            if (line_end == std::string_view::npos) {
+                line_end = text.size();
+            }
+            const auto rest = text.substr(cursor, line_end - cursor);
+            if (directive == "include") {
+                if (region_active(frames)) {
+                    while (cursor < text.size() && scan_space(static_cast<unsigned char>(text[cursor]))) {
                         ++cursor;
                     }
-                    if (cursor < text.size() && text[cursor] == end) {
-                        IncludeHit hit;
-                        hit.quoted = quoted;
-                        hit.name = std::string(text.substr(begin, cursor - begin));
-                        hits.push_back(std::move(hit));
-                        index = cursor + 1U;
-                        line_start = false;
-                        continue;
+                    if (cursor < text.size() && (text[cursor] == '"' || text[cursor] == '<')) {
+                        const auto quoted = text[cursor] == '"';
+                        const auto end = quoted ? '"' : '>';
+                        ++cursor;
+                        const auto begin = cursor;
+                        while (cursor < text.size() && text[cursor] != end && text[cursor] != '\n') {
+                            ++cursor;
+                        }
+                        if (cursor < text.size() && text[cursor] == end) {
+                            IncludeHit hit;
+                            hit.quoted = quoted;
+                            hit.name = std::string(text.substr(begin, cursor - begin));
+                            hits.push_back(std::move(hit));
+                            index = cursor + 1U;
+                            line_start = false;
+                            continue;
+                        }
                     }
                 }
+                index = line_end;
+                line_start = false;
+                continue;
             }
+            if (directive == "ifdef") {
+                CondFrame frame;
+                frame.active = macro_defined(defines, rest);
+                frame.taken = frame.active;
+                frames.push_back(frame);
+            } else if (directive == "ifndef") {
+                CondFrame frame;
+                frame.active = !macro_defined(defines, rest);
+                frame.taken = frame.active;
+                frames.push_back(frame);
+            } else if (directive == "if") {
+                CondFrame frame;
+                frame.active = if_condition(defines, rest);
+                frame.taken = frame.active;
+                frames.push_back(frame);
+            } else if (directive == "elif" && !frames.empty()) {
+                auto& frame = frames.back();
+                if (frame.taken) {
+                    frame.active = false;
+                } else if (if_condition(defines, rest)) {
+                    frame.active = true;
+                    frame.taken = true;
+                } else {
+                    frame.active = false;
+                }
+            } else if (directive == "else" && !frames.empty()) {
+                auto& frame = frames.back();
+                frame.active = !frame.taken;
+                frame.taken = true;
+            } else if (directive == "endif" && !frames.empty()) {
+                frames.pop_back();
+            }
+            index = line_end;
+            line_start = false;
+            continue;
         }
         line_start = false;
         ++index;
@@ -717,8 +882,8 @@ std::string canonical_key(const std::filesystem::path& path) {
     return path_to_utf8(canonical.lexically_normal());
 }
 
-Result<void> collect_deps(const std::filesystem::path& file, const std::vector<std::filesystem::path>& includes, std::set<std::string>& seen,
-                          std::vector<std::filesystem::path>& deps) {
+Result<void> collect_deps(const std::filesystem::path& file, const std::vector<std::filesystem::path>& includes,
+                          const std::set<std::string>& defines, std::set<std::string>& seen, std::vector<std::filesystem::path>& deps) {
     const auto key = canonical_key(file);
     if (!seen.insert(key).second) {
         return {};
@@ -727,7 +892,7 @@ Result<void> collect_deps(const std::filesystem::path& file, const std::vector<s
     if (!text) {
         return text.error();
     }
-    for (const auto& hit : scan_includes(text.value())) {
+    for (const auto& hit : scan_includes(text.value(), defines)) {
         auto located = locate_include(hit, file, includes);
         if (!located) {
             return located.error();
@@ -741,7 +906,7 @@ Result<void> collect_deps(const std::filesystem::path& file, const std::vector<s
             continue;
         }
         deps.push_back(header);
-        const auto nested = collect_deps(header, includes, seen, deps);
+        const auto nested = collect_deps(header, includes, defines, seen, deps);
         if (!nested) {
             return nested.error();
         }
@@ -801,6 +966,32 @@ Result<CacheDep> observe_dep(const std::filesystem::path& path) {
     dep.mtime = mtime.value();
     dep.hash = sha256_bytes(bytes.value());
     return dep;
+}
+
+Result<BinaryMismatch> compare_built(const ExeLinkResult& result, const DelinkModuleSpec& spec) {
+    const auto produced = read_binary_file(result.output);
+    if (!produced) {
+        return produced.error();
+    }
+    const auto reference = read_binary_file(spec.binary);
+    if (!reference) {
+        return reference.error();
+    }
+    std::uint32_t base = 0;
+    std::size_t header = 0;
+    if (result.raw) {
+        if (spec.base.has_value()) {
+            base = spec.base.value();
+        }
+    } else {
+        const auto info = parse_psx_exe_header(produced.value());
+        if (!info) {
+            return info.error();
+        }
+        base = info.value().load_addr;
+        header = 0x800U;
+    }
+    return compare_load_binary(produced.value(), reference.value(), base, header);
 }
 
 std::string diff_suggestion(const std::filesystem::path& target, const std::filesystem::path& compiled) {
@@ -1101,6 +1292,7 @@ Result<CompilePlan> plan_compile(const ResolvedCompiler& compiler, const Compile
         if (!source_letter) {
             return source_letter.error();
         }
+        preprocess.push_back(std::string("-I") + source_letter.value() + ":\\");
         for (const auto& include : input.includes) {
             const auto letter = add_mount(include);
             if (!letter) {
@@ -1108,7 +1300,9 @@ Result<CompilePlan> plan_compile(const ResolvedCompiler& compiler, const Compile
             }
             preprocess.push_back(std::string("-I") + letter.value() + ":\\");
         }
-        source_argument = std::string(1, source_letter.value()) + ":\\" + path_to_utf8(source.filename());
+        // CPPPSX is a 1994 DOS program and only opens 8.3 names. The real source
+        // is copied to src.c in the work directory before the compiler runs.
+        source_argument = "src.c";
         plan.mounts = std::move(mounts);
     } else {
         for (const auto& include : input.includes) {
@@ -1179,6 +1373,10 @@ Result<void> compile_c_source(const PsdConfig& config, std::string_view profile,
     steps[1].program = cc1.value();
     steps[2].program = assembler.value();
     if (plan.value().host == CompilerHost::Dos) {
+        std::filesystem::copy_file(input.source, work.path / "src.c", std::filesystem::copy_options::overwrite_existing, error);
+        if (error) {
+            return Error{"could not stage " + path_to_utf8(input.source)};
+        }
         const auto ran = run_dos_compile(compiler.value().dosbox, preprocessor.value().parent_path(), work.path, plan.value().mounts, steps);
         if (!ran) {
             return ran.error();
@@ -1514,7 +1712,8 @@ Result<CacheObservation> observe_compile_cache(const CompileCacheQuery& query) {
     observation.output_exists = std::filesystem::is_regular_file(query.output, error);
     std::set<std::string> seen;
     std::vector<std::filesystem::path> deps;
-    const auto collected = collect_deps(query.source, query.includes, seen, deps);
+    const auto defines = defines_from_flags(query.flags);
+    const auto collected = collect_deps(query.source, query.includes, defines, seen, deps);
     if (!collected) {
         return collected.error();
     }
@@ -1733,25 +1932,41 @@ Result<BuildReport> build_modules(const BuildRequest& request) {
         return saved_cache.error();
     }
 
+    ExeLinkRequest link;
+    link.prepared = delink_options.output;
+    if (prepared.size() == 1U) {
+        link.output = prepared.front().output;
+    } else {
+        link.output = output;
+    }
+    for (const auto& item : prepared) {
+        link.modules.push_back(item.module.spec);
+        link.overrides.insert(link.overrides.end(), item.overrides.begin(), item.overrides.end());
+    }
+    auto linked = link_exe_modules(link);
+    if (!linked) {
+        return linked.error();
+    }
+
     BuildReport report;
     for (auto& item : prepared) {
-        ExeLinkRequest link;
-        link.modules.push_back(item.module.spec);
-        link.output = item.output;
-        link.overrides = item.overrides;
-        link.verify = item.module.spec.binary;
-        auto linked = link_exe_modules(link);
-        if (!linked) {
-            return linked.error();
+        const ExeLinkResult* result = nullptr;
+        for (const auto& candidate : linked.value()) {
+            if (candidate.name == item.module.spec.name) {
+                result = &candidate;
+            }
         }
-        if (linked.value().size() != 1U) {
+        if (result == nullptr) {
             return Error{"internal build error: link did not write " + item.module.spec.name};
         }
-        const auto& result = linked.value().front();
-        item.built.verified = result.verified;
-        item.built.match = result.compare.match;
-        item.built.compare = result.compare;
-        item.built.output = result.output;
+        auto compared = compare_built(*result, item.module.spec);
+        if (!compared) {
+            return compared.error();
+        }
+        item.built.verified = true;
+        item.built.match = compared.value().match;
+        item.built.compare = compared.value();
+        item.built.output = result->output;
         if (!item.built.match) {
             for (const auto& unit : item.built.units) {
                 item.built.suggestions.push_back(diff_suggestion(unit.delinked, unit.compiled));

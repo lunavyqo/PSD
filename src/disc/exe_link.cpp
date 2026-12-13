@@ -701,12 +701,21 @@ Result<std::vector<ExeLinkResult>> link_exe_modules(const ExeLinkRequest& reques
         job.output = request.output;
         jobs.push_back(std::move(job));
     } else {
-        DelinkOptions options;
-        options.output = work.path;
-        options.modules = request.modules;
-        const auto report = delink(options);
-        if (!report) {
-            return report.error();
+        if (request.prepared.empty()) {
+            DelinkOptions options;
+            options.output = work.path;
+            options.modules = request.modules;
+            const auto report = delink(options);
+            if (!report) {
+                return report.error();
+            }
+        } else {
+            for (const auto& spec : request.modules) {
+                const auto imported = import_script(request.prepared / (spec.name + ".lnk"), work.path);
+                if (!imported) {
+                    return imported.error();
+                }
+            }
         }
         const bool single = request.modules.size() == 1U;
         if (!single) {
