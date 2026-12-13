@@ -25,6 +25,37 @@ bool contains_arg(const psd::CompilePlan& plan, std::string_view text) {
     return false;
 }
 
+std::filesystem::path write_fake_dosbox(const std::filesystem::path& dir) {
+#ifdef _WIN32
+    const auto dosbox = dir / "dosbox.cmd";
+    write_text(dosbox,
+               "@echo off\r\n"
+               "copy /Y psdrun.bat \"%~dp0captured.bat\" >nul\r\n"
+               "if errorlevel 1 exit /b 1\r\n"
+               "copy /Y cpp.rsp \"%~dp0captured.rsp\" >nul\r\n"
+               "if errorlevel 1 exit /b 1\r\n"
+               ">src.obj echo obj\r\n"
+               ">step2.log echo 0 error(s)\r\n"
+               ">>step2.log echo completed\r\n"
+               "exit /b 0\r\n");
+    return dosbox;
+#else
+    const auto dosbox = dir / "dosbox.sh";
+    write_text(dosbox,
+               "#!/bin/sh\n"
+               "here=$(dirname \"$0\")\n"
+               "cp -f psdrun.bat \"$here/captured.bat\" || exit 1\n"
+               "cp -f cpp.rsp \"$here/captured.rsp\" || exit 1\n"
+               "printf 'obj\\n' > src.obj\n"
+               "printf '0 error(s)\\n' > step2.log\n"
+               "printf 'completed\\n' >> step2.log\n"
+               "exit 0\n");
+    std::filesystem::permissions(dosbox, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+                                              std::filesystem::perms::owner_exec);
+    return dosbox;
+#endif
+}
+
 }  // namespace
 
 TEST_CASE("psd.json stores named psyq compiler profiles") {
@@ -105,21 +136,12 @@ TEST_CASE("dos compile feeds CPPPSX from a response file and captures DJGPP diag
     write_text(tools / "CPPPSX.EXE", "");
     write_text(tools / "CC1PSX.EXE", "");
     write_text(tools / "ASPSX.EXE", "");
-    write_text(dir / "dosbox.cmd",
-               "@echo off\r\n"
-               "copy /Y psdrun.bat \"%~dp0captured.bat\" >nul\r\n"
-               "if errorlevel 1 exit /b 1\r\n"
-               "copy /Y cpp.rsp \"%~dp0captured.rsp\" >nul\r\n"
-               "if errorlevel 1 exit /b 1\r\n"
-               ">src.obj echo obj\r\n"
-               ">step2.log echo 0 error(s)\r\n"
-               ">>step2.log echo completed\r\n"
-               "exit /b 0\r\n");
+    const auto dosbox = write_fake_dosbox(dir);
 
     psd::PsdConfig config;
     config.toolchain = "psyq";
     config.psyq = tools;
-    config.dosbox = dir / "dosbox.cmd";
+    config.dosbox = dosbox;
     psd::CompileInput input;
     input.source = dir / "main.c";
     input.output = dir / "main.obj";
