@@ -25,6 +25,37 @@ bool contains_arg(const psd::CompilePlan& plan, std::string_view text) {
     return false;
 }
 
+std::filesystem::path write_fake_dosbox(const std::filesystem::path& dir) {
+#ifdef _WIN32
+    const auto dosbox = dir / "dosbox.cmd";
+    write_text(dosbox,
+               "@echo off\r\n"
+               "copy /Y psdrun.bat \"%~dp0captured.bat\" >nul\r\n"
+               "if errorlevel 1 exit /b 1\r\n"
+               "copy /Y cpp.rsp \"%~dp0captured.rsp\" >nul\r\n"
+               "if errorlevel 1 exit /b 1\r\n"
+               ">src.obj echo obj\r\n"
+               ">step2.log echo 0 error(s)\r\n"
+               ">>step2.log echo completed\r\n"
+               "exit /b 0\r\n");
+    return dosbox;
+#else
+    const auto dosbox = dir / "dosbox.sh";
+    write_text(dosbox,
+               "#!/bin/sh\n"
+               "here=$(dirname \"$0\")\n"
+               "cp -f psdrun.bat \"$here/captured.bat\" || exit 1\n"
+               "cp -f cpp.rsp \"$here/captured.rsp\" || exit 1\n"
+               "printf 'obj\\n' > src.obj\n"
+               "printf '0 error(s)\\n' > step2.log\n"
+               "printf 'completed\\n' >> step2.log\n"
+               "exit 0\n");
+    std::filesystem::permissions(dosbox, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+                                              std::filesystem::perms::owner_exec);
+    return dosbox;
+#endif
+}
+
 }  // namespace
 
 TEST_CASE("psd.json stores named psyq compiler profiles") {
@@ -84,6 +115,60 @@ TEST_CASE("psd.json stores named psyq compiler profiles") {
     const auto long_name = psd::test::must(psd::plan_compile(psyq35, input));
     CHECK(contains_arg(long_name, "src.c"));
     CHECK_FALSE(contains_arg(long_name, "func_8002C43C.c"));
+    REQUIRE(plan.steps.size() == 3);
+    CHECK(plan.steps[0].name == "preprocess");
+    CHECK(plan.steps[0].arguments.find("-o") == std::string::npos);
+    CHECK(plan.steps[0].arguments.find("src.c src.i") != std::string::npos);
+    CHECK(plan.steps[0].arguments.find("-ID:/") != std::string::npos);
+    CHECK(plan.steps[0].arguments.find(":\\") == std::string::npos);
+    CHECK(plan.steps[1].arguments.find("-o src.s src.i") != std::string::npos);
+    const auto native = psd::test::must(psd::plan_compile(psyq36, input));
+    CHECK(native.host == psd::CompilerHost::Native);
+    CHECK(native.steps[0].arguments.find("-o src.i ") != std::string::npos);
+}
+
+TEST_CASE("dos compile feeds CPPPSX from a response file and captures DJGPP diagnostics") {
+    const auto dir = psd::test::make_temp_dir("dos-cpp-rsp");
+    write_text(dir / "main.c", "int probe(void) { return 1; }\n");
+    std::filesystem::create_directories(dir / "include");
+    const auto tools = dir / "psyq";
+    std::filesystem::create_directories(tools);
+    write_text(tools / "CPPPSX.EXE", "");
+    write_text(tools / "CC1PSX.EXE", "");
+    write_text(tools / "ASPSX.EXE", "");
+    const auto dosbox = write_fake_dosbox(dir);
+
+    psd::PsdConfig config;
+    config.toolchain = "psyq";
+    config.psyq = tools;
+    config.dosbox = dosbox;
+    psd::CompileInput input;
+    input.source = dir / "main.c";
+    input.output = dir / "main.obj";
+    input.includes = {dir / "include"};
+    input.defines = {"USER=1"};
+    input.optimize = "O2";
+    input.small_data = "G8";
+    psd::test::must(psd::compile_c_source(config, "", input));
+
+    const auto bat_bytes = psd::test::must(psd::read_binary_file(dir / "captured.bat"));
+    const auto rsp_bytes = psd::test::must(psd::read_binary_file(dir / "captured.rsp"));
+    const std::string bat(bat_bytes.begin(), bat_bytes.end());
+    const std::string rsp(rsp_bytes.begin(), rsp_bytes.end());
+    CHECK(bat.find("set GO32=2r1\r\n") != std::string::npos);
+    CHECK(bat.find("p:\\CPPPSX.EXE @cpp.rsp > step0.log\r\n") != std::string::npos);
+    CHECK(bat.find("p:\\CC1PSX.EXE -quiet -O2 -G8 -o src.s src.i > step1.log\r\n") != std::string::npos);
+    CHECK(bat.find("-o src.i src.c") == std::string::npos);
+    CHECK(rsp.find("-DUSER=1\r\n") != std::string::npos);
+    CHECK(rsp.find("-ID:/\r\n") != std::string::npos);
+    CHECK(rsp.find("-IE:/\r\n") != std::string::npos);
+    CHECK(rsp.find(":\\") == std::string::npos);
+    CHECK(rsp.find("-o\r\n") == std::string::npos);
+    const auto src_c = rsp.find("src.c\r\n");
+    const auto src_i = rsp.find("src.i\r\n");
+    CHECK(src_c != std::string::npos);
+    CHECK(src_i != std::string::npos);
+    CHECK(src_c < src_i);
 }
 
 TEST_CASE("build manifests reject unknown optimization and remember source names") {

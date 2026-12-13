@@ -498,6 +498,50 @@ Result<void> run_native_step(const std::filesystem::path& program, const std::fi
     return {};
 }
 
+// PsyQ 3.5 CPPPSX reads DJGPP @files. The real flags exceed the DOS 127-byte
+// command tail, so they go in the file, one argument per line.
+Result<void> write_response_file(const std::filesystem::path& path, std::string_view arguments) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        return Error{"could not write the preprocessor response file"};
+    }
+    std::size_t index = 0;
+    while (index < arguments.size()) {
+        while (index < arguments.size() && arguments[index] == ' ') {
+            ++index;
+        }
+        if (index >= arguments.size()) {
+            break;
+        }
+        const auto begin = index;
+        if (arguments[index] == '"') {
+            ++index;
+            while (index < arguments.size()) {
+                if (arguments[index] == '\\' && index + 1 < arguments.size()) {
+                    index += 2;
+                    continue;
+                }
+                if (arguments[index] == '"') {
+                    ++index;
+                    break;
+                }
+                ++index;
+            }
+        } else {
+            while (index < arguments.size() && arguments[index] != ' ') {
+                ++index;
+            }
+        }
+        const auto token = arguments.substr(begin, index - begin);
+        out.write(token.data(), static_cast<std::streamsize>(token.size()));
+        out << "\r\n";
+    }
+    if (!out) {
+        return Error{"could not write the preprocessor response file"};
+    }
+    return {};
+}
+
 Result<void> run_dos_compile(const std::filesystem::path& dosbox, const std::filesystem::path& tools,
                              const std::filesystem::path& directory, const std::vector<std::filesystem::path>& mounts,
                              const std::vector<CompileStep>& steps) {
@@ -516,9 +560,20 @@ Result<void> run_dos_compile(const std::filesystem::path& dosbox, const std::fil
         }
         bat << "@echo off\r\n";
         bat << "set PATH=p:\\;%PATH%\r\n";
+        // Without this, DJGPP writes CPPPSX and CC1PSX diagnostics to stderr,
+        // which DOS redirection does not capture.
+        bat << "set GO32=2r1\r\n";
         for (std::size_t index = 0; index < steps.size(); ++index) {
             const auto log = "step" + std::to_string(index) + ".log";
-            bat << "p:\\" << steps[index].program.filename().string() << ' ' << steps[index].arguments << " > " << log << "\r\n";
+            std::string arguments = steps[index].arguments;
+            if (steps[index].name == "preprocess") {
+                const auto wrote = write_response_file(directory / "cpp.rsp", arguments);
+                if (!wrote) {
+                    return wrote.error();
+                }
+                arguments = "@cpp.rsp";
+            }
+            bat << "p:\\" << steps[index].program.filename().string() << ' ' << arguments << " > " << log << "\r\n";
             bat << "if errorlevel 1 goto fail\r\n";
         }
         bat << "goto done\r\n:fail\r\necho fail> psd.err\r\n:done\r\n";
@@ -1292,26 +1347,31 @@ Result<CompilePlan> plan_compile(const ResolvedCompiler& compiler, const Compile
         if (!source_letter) {
             return source_letter.error();
         }
-        preprocess.push_back(std::string("-I") + source_letter.value() + ":\\");
+        // Forward slashes: CPPPSX is DJGPP, and -Id:\ makes the backslash escape
+        // the following delimiter.
+        preprocess.push_back(std::string("-I") + source_letter.value() + ":/");
         for (const auto& include : input.includes) {
             const auto letter = add_mount(include);
             if (!letter) {
                 return letter.error();
             }
-            preprocess.push_back(std::string("-I") + letter.value() + ":\\");
+            preprocess.push_back(std::string("-I") + letter.value() + ":/");
         }
         // CPPPSX is a 1994 DOS program and only opens 8.3 names. The real source
         // is copied to src.c in the work directory before the compiler runs.
+        // PsyQ 3.5 takes positional input then output; it rejects -o.
         source_argument = "src.c";
         plan.mounts = std::move(mounts);
+        preprocess.push_back(source_argument);
+        preprocess.push_back("src.i");
     } else {
         for (const auto& include : input.includes) {
             preprocess.push_back("-I" + path_to_utf8(make_absolute(include)));
         }
+        preprocess.push_back("-o");
+        preprocess.push_back("src.i");
+        preprocess.push_back(source_argument);
     }
-    preprocess.push_back("-o");
-    preprocess.push_back("src.i");
-    preprocess.push_back(source_argument);
     std::vector<std::string> cc1 = {"-quiet"};
     if (!optimize.value().empty()) {
         cc1.push_back(optimize.value());
