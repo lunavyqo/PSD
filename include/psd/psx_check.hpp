@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace psd {
@@ -14,6 +16,8 @@ struct PsxCheck {
     bool match = false;
     std::size_t mismatch_at = 0;
 };
+
+[[nodiscard]] std::string format_aspsx_source(std::string_view source);
 
 // Assemble header.s, rodata.s, text.s, and data.s and compare the bytes to the
 // executable. The listing is not tied to one assembler. psd.json, in the same
