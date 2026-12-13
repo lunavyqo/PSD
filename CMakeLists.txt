@@ -95,6 +95,10 @@ add_library(psd_core STATIC
     src/disc/psx_disasm.cpp
     src/disc/psx_check.cpp
     src/disc/delink.cpp
+    src/disc/psyq_obj.cpp
+    src/disc/exe_diff.cpp
+    src/disc/exe_link.cpp
+    src/disc/exe_build.cpp
     src/disc/manifest.cpp
     src/disc/extractor.cpp
     src/disc/verifier.cpp
@@ -124,6 +128,9 @@ add_executable(psd_tests
     tests/test_mips.cpp
     tests/test_psx_disasm.cpp
     tests/test_delink.cpp
+    tests/test_diff.cpp
+    tests/test_link_pack.cpp
+    tests/test_build_config.cpp
     tests/test_manifest.cpp
     tests/test_extractor.cpp
     tests/test_verifier.cpp
