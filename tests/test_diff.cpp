@@ -228,6 +228,92 @@ TEST_CASE("psyq object parser keeps branch symbols when the section id is 2") {
     CHECK(psd::find_psyq_section(object, ".rodata") == nullptr);
 }
 
+TEST_CASE("psyq parser accepts ASPSX section relocations and debug records") {
+    std::vector<std::uint8_t> bytes = {'L', 'N', 'K', 0x02, 0x2E, 0x07};
+    append_section(bytes, 0x2801U, ".rdata");
+    append_section(bytes, 0x2802U, ".text");
+    bytes.push_back(0x1C);
+    append_u16(bytes, 1U);
+    append_name(bytes, "FUNC.C");
+    bytes.push_back(0x06);
+    append_u16(bytes, 0x2802U);
+    bytes.push_back(0x02);
+    append_u16(bytes, 8U);
+    append_u32(bytes, 0x3C020000U);
+    append_u32(bytes, 0x00000000U);
+    bytes.push_back(0x0A);
+    bytes.push_back(0x52);
+    append_u16(bytes, 0U);
+    bytes.push_back(0x2C);
+    bytes.push_back(0x04);
+    append_u16(bytes, 0x2801U);
+    bytes.push_back(0x00);
+    append_u32(bytes, 0x10U);
+    bytes.push_back(0x0A);
+    bytes.push_back(0x10);
+    append_u16(bytes, 4U);
+    bytes.push_back(0x04);
+    append_u16(bytes, 0x2801U);
+    bytes.push_back(0x12);
+    append_u16(bytes, 0x2802U);
+    append_u32(bytes, 0U);
+    append_name(bytes, "static_func");
+    bytes.push_back(0x30);
+    append_u16(bytes, 7U);
+    append_u16(bytes, 0x2801U);
+    append_u32(bytes, 4U);
+    append_name(bytes, "common_sym");
+    bytes.push_back(0x4A);
+    append_u16(bytes, 0x2802U);
+    append_u32(bytes, 0U);
+    append_u16(bytes, 1U);
+    append_u32(bytes, 1U);
+    append_u16(bytes, 30U);
+    append_u32(bytes, 0U);
+    append_u16(bytes, 31U);
+    append_u32(bytes, 0U);
+    append_u32(bytes, 0U);
+    append_name(bytes, "static_func");
+    bytes.push_back(0x4C);
+    append_u16(bytes, 0x2802U);
+    append_u32(bytes, 4U);
+    append_u32(bytes, 10U);
+    bytes.push_back(0x38);
+    append_u16(bytes, 0U);
+    append_u32(bytes, 3U);
+    bytes.push_back(0x00);
+
+    const auto object = psd::test::must(psd::parse_psyq_object(bytes));
+    const auto* text = psd::find_psyq_section(object, ".text");
+    REQUIRE(text != nullptr);
+    REQUIRE(text->relocs.size() == 2);
+    CHECK(text->relocs[0].kind == psd::PsyqRelocKind::Hi);
+    CHECK(text->relocs[0].symbol == ".rdata");
+    CHECK(text->relocs[0].addend == 0x10);
+    CHECK(text->relocs[1].kind == psd::PsyqRelocKind::Word);
+    CHECK(text->relocs[1].symbol == ".rdata");
+    CHECK(text->relocs[1].addend == 0);
+    bool found_local = false;
+    bool found_common = false;
+    for (const auto& symbol : object.symbols) {
+        if (symbol.name == "static_func" && symbol.defined && symbol.value == 0U) {
+            found_local = true;
+        }
+        if (symbol.name == "common_sym" && symbol.defined) {
+            found_common = true;
+        }
+    }
+    CHECK(found_local);
+    CHECK(found_common);
+    const auto same = diff_objects(bytes, bytes);
+    CHECK(same.match);
+
+    bytes.back() = 0xFF;
+    const auto unknown = psd::parse_psyq_object(bytes);
+    REQUIRE_FALSE(unknown.ok());
+    CHECK(unknown.message().find("FF") != std::string::npos);
+}
+
 TEST_CASE("object diff reports exact matches, edits, and relocation-only changes") {
     const std::vector<std::uint32_t> program = {0x00000000U, 0x24020001U, 0x03E00008U};
     const auto matched = encode_object({text_section(program)}, {});

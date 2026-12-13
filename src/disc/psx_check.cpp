@@ -965,7 +965,11 @@ Result<void> run_dos_psyq(const ToolConfig& config, const std::filesystem::path&
         bat << "@echo off\r\n"
             << "if exist psd.err del psd.err\r\n"
             << "p:\\" << exe.filename().string() << ' ' << arguments << " > " << log_path.filename().string() << "\r\n"
-            << "if errorlevel 1 echo fail> psd.err\r\n";
+            << "if errorlevel 1 goto fail\r\n"
+            << "goto done\r\n"
+            << ":fail\r\n"
+            << "echo fail> psd.err\r\n"
+            << ":done\r\n";
     }
     {
         std::ofstream conf(conf_path, std::ios::binary);
@@ -993,15 +997,23 @@ Result<void> run_dos_psyq(const ToolConfig& config, const std::filesystem::path&
     if (std::system(command.c_str()) != 0) {
         return Error{with_log(failure, dosbox_log) + "\nthe DOS emulator failed"};
     }
+    const auto failed = std::filesystem::is_regular_file(err_path, error);
     if (!std::filesystem::is_regular_file(log_path, error)) {
-        return Error{std::string(failure) + "\nthe DOS emulator produced no output"};
+        auto message = std::string(failure) + "\nthe DOS emulator produced no output";
+        if (failed) {
+            message += with_log("", err_path);
+        }
+        return Error{std::move(message)};
     }
     const auto logged = read_binary_file(log_path);
     const auto text = logged.ok() ? std::string(logged.value().begin(), logged.value().end()) : std::string{};
     const auto clean = text.find("\n0 error(s)") != std::string::npos || text.rfind("0 error(s)", 0) == 0;
-    if (!clean || text.find("completed") == std::string::npos || text.find("Error") != std::string::npos ||
-        text.find("Warning") != std::string::npos) {
-        return Error{with_log(failure, log_path)};
+    if (failed || !clean || text.find("completed") == std::string::npos) {
+        auto message = with_log(failure, log_path);
+        if (failed) {
+            message += with_log("", err_path);
+        }
+        return Error{std::move(message)};
     }
     return {};
 }

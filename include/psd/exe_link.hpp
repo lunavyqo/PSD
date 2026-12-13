@@ -50,6 +50,9 @@ struct ExeLinkRequest {
     std::vector<LinkOverride> overrides;
     std::filesystem::path override_dir;
     std::filesystem::path verify;
+    // Directory of an earlier delink. Each module's <name>.lnk is linked from
+    // here, so a build does not delink the same modules a second time.
+    std::filesystem::path prepared;
     bool force_raw = false;
     std::optional<std::uint32_t> raw_base;
 };
