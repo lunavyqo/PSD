@@ -27,12 +27,53 @@ A release contains these files:
   "psyq": "C:/psyq36",
   "dosbox": "C:/DOSBox-X/dosbox-x.exe",
   "psyq40": "C:/psyq40",
-  "gnu": "/usr"
+  "gnu": "/usr",
+  "compilers": {
+    "psyq35": {"toolchain": "psyq", "psyq": "C:/psyq35"},
+    "psyq36": {"toolchain": "psyq40", "psyq40": "C:/psyq40"}
+  }
 }
 ```
 
 `psyq` runs the DOS programs through that emulator. `psyq40` runs the Windows programs directly. On Linux and macOS, a PsyQ 4.0 executable is run with Wine. On Windows, an ELF GNU tool runs through WSL.
 
+`compilers` is optional. Each name is a profile `psd exe compile` and `psd exe build` can select. A profile's `toolchain` is `psyq` or `psyq40`. An empty `psyq`, `psyq40`, or `dosbox` uses the value at the top of the file. `preprocessor`, `compiler`, and `assembler` name the programs and default to `CPPPSX.EXE`, `CC1PSX.EXE`, and `ASPSX.EXE`. Paths in the file are relative to `psd.json`. A project can keep those paths out of the source tree.
+
 A JSON file passed with `-c` can list several modules. Paths in that file are relative to the JSON file. `-o` overrides the JSON `output` directory. The executable form and `-c` are separate; passing both is an error.
 
 Each module needs `name`, `object` (the PS-X EXE or raw image), `delinks`, `symbols`, and `relocs`. A raw image sets `base` to its load address, and `gp` when an instruction uses gp. Relocation kinds are `jump`, `branch`, `hi`, `lo`, `gprel`, and `word`.
+
+`psd exe diff target.obj compiled.obj` compares two PsyQ LNK version 2 objects. It disassembles each code word and prints the relocation at that offset. `--symbol` limits the diff to one defined function. `--section` limits it to one section. `.rodata` and `.rdata` are the same section. `-C` is the number of unchanged instructions to show around a difference. `--json` prints one JSON object and no other text. The command exits 0 when the bytes and relocations match, 1 when they differ, and 2 when the arguments or the objects cannot be read. A relocation difference is reported on its own when the instruction mnemonic and the registers outside the relocated field are the same.
+
+`psd exe link` runs PSYLINK on a delink, or on a `.lnk` script passed with `--script`, and writes a PS-X EXE or a raw overlay. `--override name=compiled.obj` may be repeated. The name matches an `include` path, that path without its extension, or a bare file name, so `src/main.c` replaces `include src/main.obj`. A `--override` value with no `=` is a directory, and an include is replaced when that relative path exists there. `-o` is the PS-X EXE, the raw overlay, or a directory when more than one module is linked. The PS-X EXE keeps the 2048-byte header of the reference executable, checks the linked load address against that header, and pads the payload to a multiple of 2048 bytes. `--base` on a script, or a reference file that is not a PS-X EXE, writes the load image with no header. `--verify` compares the result byte for byte and names the first offset that differs. The command exits 0 when the write succeeds and the verification matches, 1 when the tools fail or the bytes differ, and 2 when the arguments are incomplete.
+
+`psd exe compile src/main.c -o build/main.obj` runs the configured preprocessor, `CC1PSX`, and `ASPSX`. `-I` and `-D` are repeated. `-O1`, `-O2`, `--optimize`, `-G0`, `-G8`, and `--small-data` select the compiler flags. `--compiler` selects a profile. `--config` selects a `psd.json` other than the one next to the executable.
+
+`psd exe build build.json` reads a manifest, delinks each module, compiles each `.c` file whose source, headers, flags, or compiler changed, links the compiled objects in place of the delinked ones, and compares the result to the retail binary. The cache is `cache.json` in the build directory. `-o` overrides the manifest `output` directory. `--diff` prints an object diff when a module does not match. The command exits 0 when every module matches, 1 when a compile, link, or comparison fails, and 2 when the manifest or the arguments are not usable.
+
+A build manifest looks like this. Paths are relative to the manifest. `delink` defaults to the `file` string as written, which is the name in `delinks.txt`.
+
+```json
+{
+  "output": "build",
+  "compiler": "psyq36",
+  "includes": ["include"],
+  "defines": ["GAME=1"],
+  "optimize": "O2",
+  "small_data": "G8",
+  "modules": [
+    {
+      "name": "main",
+      "object": "SLUS_000.01",
+      "delinks": "delinks.txt",
+      "symbols": "symbols.txt",
+      "relocs": "relocs.txt",
+      "sources": [
+        {"file": "src/main.c", "compiler": "psyq35", "optimize": "O1"}
+      ]
+    }
+  ]
+}
+```
+
+`optimize` is `O1` or `O2`. `small_data` is `G0` or `G8`. A source entry can be a path or an object. Only `.c` files are compiled. `includes` and `defines` on a source are added to the module and manifest lists. `compiler`, `optimize`, and `small_data` on a source replace the module value, which replaces the manifest value.

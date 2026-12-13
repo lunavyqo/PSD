@@ -1,5 +1,8 @@
 #include "psd/builder.hpp"
 #include "psd/delink.hpp"
+#include "psd/exe_build.hpp"
+#include "psd/exe_diff.hpp"
+#include "psd/exe_link.hpp"
 #include "psd/extractor.hpp"
 #include "psd/psx_check.hpp"
 #include "psd/psx_disasm.hpp"
@@ -241,6 +244,30 @@ int load_cli_delink(psd::DelinkOptions& options, bool require_output, const char
     return 0;
 }
 
+int parse_link_overrides(const std::vector<std::string>& args, std::vector<psd::LinkOverride>& overrides,
+                         std::filesystem::path& directory) {
+    for (const auto& arg : args) {
+        const auto eq = arg.find('=');
+        if (eq == std::string::npos) {
+            if (!directory.empty()) {
+                fmt::print(stderr, "exe link accepts one override directory\n");
+                return 2;
+            }
+            directory = psd::path_from_utf8(arg);
+            continue;
+        }
+        if (eq == 0U || eq + 1U >= arg.size()) {
+            fmt::print(stderr, "an override is name=object or a directory of compiled objects\n");
+            return 2;
+        }
+        psd::LinkOverride item;
+        item.name = arg.substr(0, eq);
+        item.object = arg.substr(eq + 1U);
+        overrides.push_back(std::move(item));
+    }
+    return 0;
+}
+
 }  // namespace
 
 #ifdef _WIN32
@@ -280,7 +307,12 @@ int main(int argc, char** argv) {
         "  psd exe disasm SLUS_003.39 -o asm\n"
         "  psd exe check -a asm SLUS_003.39\n"
         "  psd exe check SLUS_003.39 --delinks delinks.txt --symbols symbols.txt --relocs relocs.txt\n"
-        "  psd exe delink SLUS_003.39 -o build/delinks --delinks delinks.txt --symbols symbols.txt --relocs relocs.txt");
+        "  psd exe delink SLUS_003.39 -o build/delinks --delinks delinks.txt --symbols symbols.txt --relocs relocs.txt\n"
+        "  psd exe diff target.obj compiled.obj --symbol func\n"
+        "  psd exe link SLUS_003.39 -o rebuilt.exe --delinks delinks.txt --symbols symbols.txt --relocs relocs.txt\n"
+        "  psd exe compile src/main.c -o build/main.obj -O2 -G8\n"
+        "  psd exe build build.json\n"
+        "psd.json may contain a compilers object with named PsyQ profiles.");
 
     auto* disc = app.add_subcommand("disc", "Read, extract, rebuild, or verify a disc image");
     disc->alias("rom");
@@ -322,7 +354,7 @@ int main(int argc, char** argv) {
     verify->add_option("rebuilt", rebuilt, "Rebuilt disc image")->required();
     verify->add_option("--max-diffs", max_diffs, "Maximum differing sectors to describe")->default_val(10);
 
-    auto* exe = app.add_subcommand("exe", "Disassemble, check, or delink a PS-X EXE");
+    auto* exe = app.add_subcommand("exe", "Disassemble, diff, compile, link, or delink a PS-X EXE");
     exe->require_subcommand(1);
     auto* disasm = exe->add_subcommand("disasm", "Write MIPS assembly. The listing does not target one assembler");
     disasm->add_option("inputs", exe_inputs, "PS-X EXE files")->required()->expected(-1);
@@ -356,6 +388,74 @@ int main(int argc, char** argv) {
     check->add_option("--name", module_name, "Module name for one executable");
     check->add_option("--base", base_text, "Load address for a raw image");
     check->add_option("--gp", gp_text, "gp value for a raw image");
+
+    std::string diff_target;
+    std::string diff_compiled;
+    std::string diff_symbol;
+    std::string diff_section;
+    int diff_context = 3;
+    bool diff_json = false;
+    auto* diff_cmd = exe->add_subcommand("diff", "Compare two PsyQ LNK objects instruction by instruction");
+    diff_cmd->add_option("target", diff_target, "Reference PsyQ .obj")->required();
+    diff_cmd->add_option("compiled", diff_compiled, "Compiled PsyQ .obj")->required();
+    diff_cmd->add_option("--symbol", diff_symbol, "Compare one defined symbol");
+    diff_cmd->add_option("--section", diff_section, "Compare one section");
+    diff_cmd->add_option("-C,--context", diff_context, "Unchanged instructions to show around a difference")
+        ->default_val(3)
+        ->check(CLI::NonNegativeNumber);
+    diff_cmd->add_flag("--json", diff_json, "Print the diff as one JSON object");
+
+    std::string link_script;
+    std::string link_verify;
+    std::vector<std::string> link_overrides;
+    auto* link_cmd = exe->add_subcommand("link", "Link a delink or a PSYLINK script into a PS-X EXE or raw overlay");
+    link_cmd->add_option("-c,--config", delink_config, "JSON file naming the modules");
+    link_cmd->add_option("-o,--output", output, "PS-X EXE, raw overlay, or a directory of them");
+    link_cmd->add_option("--script", link_script, "PSYLINK command file to link instead of a delink");
+    link_cmd->add_option("--override", link_overrides, "name=compiled.obj, or a directory of compiled objects")->expected(-1);
+    link_cmd->add_option("--verify", link_verify, "Compare the linked binary to this file");
+    link_cmd->add_option("--delinks", delinks_path, "delinks.txt for one executable");
+    link_cmd->add_option("--symbols", symbols_path, "symbols.txt for one executable");
+    link_cmd->add_option("--relocs", relocs_path, "relocs.txt for one executable");
+    link_cmd->add_option("--name", module_name, "Module name for one executable");
+    link_cmd->add_option("--base", base_text, "Load address for a raw image or a raw script link");
+    link_cmd->add_option("--gp", gp_text, "gp value for a raw image");
+    link_cmd->add_option("executable", delink_exe, "PS-X EXE, or a raw image with --base");
+
+    std::vector<std::string> compile_includes;
+    std::vector<std::string> compile_defines;
+    std::string compile_optimize;
+    std::string compile_small;
+    std::string compile_profile;
+    std::string compile_config;
+    std::string compile_source;
+    bool compile_o1 = false;
+    bool compile_o2 = false;
+    bool compile_g0 = false;
+    bool compile_g8 = false;
+    auto* compile_cmd = exe->add_subcommand("compile", "Compile one .c file to a PsyQ object");
+    compile_cmd->allow_non_standard_option_names();
+    compile_cmd->add_option("source", compile_source, "C source file")->required();
+    compile_cmd->add_option("-o,--output", output, "Output PsyQ .obj")->required();
+    compile_cmd->add_option("-I,--include", compile_includes, "Include directory");
+    compile_cmd->add_option("-D", compile_defines, "Preprocessor define");
+    compile_cmd->add_flag("-O1", compile_o1, "Pass -O1 to CC1PSX");
+    compile_cmd->add_flag("-O2", compile_o2, "Pass -O2 to CC1PSX");
+    compile_cmd->add_flag("-G0", compile_g0, "Pass -G0 to CC1PSX");
+    compile_cmd->add_flag("-G8", compile_g8, "Pass -G8 to CC1PSX");
+    compile_cmd->add_option("--optimize", compile_optimize, "O1 or O2");
+    compile_cmd->add_option("--small-data", compile_small, "G0 or G8");
+    compile_cmd->add_option("--compiler", compile_profile, "Named compiler profile in psd.json");
+    compile_cmd->add_option("--config", compile_config, "psd.json to read instead of the one next to psd");
+
+    std::string build_manifest;
+    std::string build_config;
+    bool build_diff = false;
+    auto* build_cmd = exe->add_subcommand("build", "Delink, compile changed sources, link, and verify");
+    build_cmd->add_option("manifest", build_manifest, "JSON build manifest")->required();
+    build_cmd->add_option("-o,--output", output, "Build directory");
+    build_cmd->add_flag("--diff", build_diff, "Print an object diff for a module that does not match");
+    build_cmd->add_option("--config", build_config, "psd.json to read instead of the one next to psd");
 
     try {
 #ifdef _WIN32
@@ -571,6 +671,220 @@ int main(int argc, char** argv) {
                 fmt::print("wrote {}\n", psd::path_to_utf8(script));
             }
             return 0;
+        }
+        if (diff_cmd->parsed()) {
+            const auto target_path = psd::path_from_utf8(diff_target);
+            const auto compiled_path = psd::path_from_utf8(diff_compiled);
+            const auto target_bytes = psd::read_binary_file(target_path);
+            if (!target_bytes) {
+                fmt::print(stderr, "{}\n", target_bytes.message());
+                return 2;
+            }
+            const auto compiled_bytes = psd::read_binary_file(compiled_path);
+            if (!compiled_bytes) {
+                fmt::print(stderr, "{}\n", compiled_bytes.message());
+                return 2;
+            }
+            const auto target_object = psd::parse_psyq_object(target_bytes.value());
+            if (!target_object) {
+                fmt::print(stderr, "{}\n", target_object.message());
+                return 2;
+            }
+            const auto compiled_object = psd::parse_psyq_object(compiled_bytes.value());
+            if (!compiled_object) {
+                fmt::print(stderr, "{}\n", compiled_object.message());
+                return 2;
+            }
+            psd::ObjDiffOptions diff_options;
+            diff_options.target_name = psd::path_to_utf8(target_path.filename());
+            diff_options.compiled_name = psd::path_to_utf8(compiled_path.filename());
+            diff_options.symbol = diff_symbol;
+            diff_options.section = diff_section;
+            diff_options.context = diff_context;
+            const auto diff = psd::diff_psyq_objects(target_object.value(), compiled_object.value(), diff_options);
+            if (!diff) {
+                fmt::print(stderr, "{}\n", diff.message());
+                return 2;
+            }
+            if (diff_json) {
+                fmt::print("{}\n", psd::format_obj_diff_json(diff.value()));
+            } else {
+                fmt::print("{}", psd::format_obj_diff(diff.value(), diff_context));
+            }
+            return diff.value().match ? 0 : 1;
+        }
+        if (link_cmd->parsed()) {
+            const bool script_mode = !link_script.empty();
+            const bool delink_flags = !delink_config.empty() || !delink_exe.empty() || !delinks_path.empty() || !symbols_path.empty() ||
+                                      !relocs_path.empty() || !module_name.empty() || !gp_text.empty();
+            if (script_mode && delink_flags) {
+                fmt::print(stderr, "exe link accepts either a linker script or a delink, not both\n");
+                return 2;
+            }
+            if (!script_mode && delink_config.empty() && delink_exe.empty() && delinks_path.empty() && symbols_path.empty() &&
+                relocs_path.empty()) {
+                fmt::print(stderr, "exe link needs a linker script or a delink\n");
+                return 2;
+            }
+            psd::ExeLinkRequest request;
+            std::vector<psd::LinkOverride> overrides;
+            const auto parsed_overrides = parse_link_overrides(link_overrides, overrides, request.override_dir);
+            if (parsed_overrides != 0) {
+                return parsed_overrides;
+            }
+            request.overrides = std::move(overrides);
+            if (!link_verify.empty()) {
+                request.verify = psd::path_from_utf8(link_verify);
+            }
+            if (script_mode) {
+                if (output.empty()) {
+                    fmt::print(stderr, "exe link needs -o\n");
+                    return 2;
+                }
+                request.script = psd::path_from_utf8(link_script);
+                request.output = psd::path_from_utf8(output);
+                if (!base_text.empty()) {
+                    const auto parsed = parse_cli_u32(base_text);
+                    if (!parsed) {
+                        fmt::print(stderr, "--base {}\n", parsed.message());
+                        return 2;
+                    }
+                    request.force_raw = true;
+                    request.raw_base = parsed.value();
+                }
+            } else {
+                psd::DelinkOptions options;
+                const auto usage = load_cli_delink(options, true, "exe link", delink_config, delink_exe, output, delinks_path,
+                                                   symbols_path, relocs_path, module_name, base_text, gp_text);
+                if (usage != 0) {
+                    return usage;
+                }
+                request.modules = std::move(options.modules);
+                request.output = options.output;
+            }
+            const auto linked = psd::link_exe_modules(request);
+            if (!linked) {
+                fmt::print(stderr, "{}\n", linked.message());
+                return 1;
+            }
+            bool matched = true;
+            for (const auto& result : linked.value()) {
+                fmt::print("wrote {}\n", psd::path_to_utf8(result.output));
+                if (!result.verified) {
+                    continue;
+                }
+                if (!result.compare.match) {
+                    fmt::print(stderr, "{} {}\n", result.name, psd::format_binary_mismatch(result.compare));
+                    matched = false;
+                } else {
+                    fmt::print("match {}\n", result.name);
+                }
+            }
+            return matched ? 0 : 1;
+        }
+        if (compile_cmd->parsed()) {
+            if ((compile_o1 && compile_o2) || (compile_g0 && compile_g8)) {
+                fmt::print(stderr, "exe compile accepts one optimization level and one small-data size\n");
+                return 2;
+            }
+            std::string optimize;
+            if (compile_o1) {
+                optimize = "-O1";
+            } else if (compile_o2) {
+                optimize = "-O2";
+            }
+            if (!compile_optimize.empty()) {
+                if (!optimize.empty()) {
+                    fmt::print(stderr, "exe compile accepts one of -O1, -O2, or --optimize\n");
+                    return 2;
+                }
+                const auto canonical = psd::canonical_optimize(compile_optimize);
+                if (!canonical) {
+                    fmt::print(stderr, "{}\n", canonical.message());
+                    return 2;
+                }
+                optimize = canonical.value();
+            }
+            std::string small_data;
+            if (compile_g0) {
+                small_data = "-G0";
+            } else if (compile_g8) {
+                small_data = "-G8";
+            }
+            if (!compile_small.empty()) {
+                if (!small_data.empty()) {
+                    fmt::print(stderr, "exe compile accepts one of -G0, -G8, or --small-data\n");
+                    return 2;
+                }
+                const auto canonical = psd::canonical_small_data(compile_small);
+                if (!canonical) {
+                    fmt::print(stderr, "{}\n", canonical.message());
+                    return 2;
+                }
+                small_data = canonical.value();
+            }
+            psd::Result<psd::PsdConfig> config = compile_config.empty() ? psd::load_default_psd_config()
+                                                                       : psd::load_psd_config(psd::path_from_utf8(compile_config));
+            if (!config) {
+                fmt::print(stderr, "{}\n", config.message());
+                return 1;
+            }
+            psd::CompileInput compile_input;
+            compile_input.source = psd::path_from_utf8(compile_source);
+            compile_input.output = psd::path_from_utf8(output);
+            compile_input.optimize = std::move(optimize);
+            compile_input.small_data = std::move(small_data);
+            compile_input.defines = compile_defines;
+            for (const auto& include : compile_includes) {
+                compile_input.includes.push_back(psd::path_from_utf8(include));
+            }
+            const auto compiled = psd::compile_c_source(config.value(), compile_profile, compile_input);
+            if (!compiled) {
+                fmt::print(stderr, "{}\n", compiled.message());
+                return 1;
+            }
+            fmt::print("wrote {}\n", psd::path_to_utf8(compile_input.output));
+            return 0;
+        }
+        if (build_cmd->parsed()) {
+            const auto loaded_manifest = psd::load_build_manifest(psd::path_from_utf8(build_manifest));
+            if (!loaded_manifest) {
+                fmt::print(stderr, "{}\n", loaded_manifest.message());
+                return 2;
+            }
+            psd::BuildRequest request;
+            request.manifest = loaded_manifest.value();
+            if (!output.empty()) {
+                request.output = psd::path_from_utf8(output);
+            }
+            if (!build_config.empty()) {
+                request.config = psd::path_from_utf8(build_config);
+            }
+            request.show_diff = build_diff;
+            const auto built = psd::build_modules(request);
+            if (!built) {
+                fmt::print(stderr, "{}\n", built.message());
+                return 1;
+            }
+            bool matched = true;
+            for (const auto& module : built.value().modules) {
+                fmt::print("{}: compiled {}, cached {}, {}\n", module.name, module.compiled, module.cached,
+                           module.match ? "match" : "mismatch");
+                if (module.match) {
+                    continue;
+                }
+                matched = false;
+                if (module.verified) {
+                    fmt::print(stderr, "{} {}\n", module.name, psd::format_binary_mismatch(module.compare));
+                }
+                for (const auto& suggestion : module.suggestions) {
+                    fmt::print(stderr, "{}\n", suggestion);
+                }
+                if (!module.diff.empty()) {
+                    fmt::print(stderr, "{}", module.diff);
+                }
+            }
+            return matched ? 0 : 1;
         }
     } catch (const std::exception& exception) {
         fmt::print(stderr, "{}\n", exception.what());
