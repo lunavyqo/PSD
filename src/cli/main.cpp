@@ -6,6 +6,7 @@
 #include "psd/extractor.hpp"
 #include "psd/psx_check.hpp"
 #include "psd/psx_disasm.hpp"
+#include "psd/psx_exe.hpp"
 #include "psd/util.hpp"
 #include "psd/verifier.hpp"
 
@@ -14,6 +15,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -356,9 +358,11 @@ int main(int argc, char** argv) {
 
     auto* exe = app.add_subcommand("exe", "Disassemble, diff, compile, link, or delink a PS-X EXE");
     exe->require_subcommand(1);
+    std::string raw_base_text;
     auto* disasm = exe->add_subcommand("disasm", "Write MIPS assembly. The listing does not target one assembler");
-    disasm->add_option("inputs", exe_inputs, "PS-X EXE files")->required()->expected(-1);
+    disasm->add_option("inputs", exe_inputs, "PS-X EXE files, or raw images with --base")->required()->expected(-1);
     disasm->add_option("-o,--output", output, "Directory for the assembly")->required();
+    disasm->add_option("--base", raw_base_text, "Load address of an input that is not a PS-X EXE");
     auto* check = exe->add_subcommand("check", "Assemble a disassembly, or link a delink, and compare it to the executable");
     check->add_option("inputs", exe_inputs, "PS-X EXE files, or one image when linking a delink")->expected(-1);
     check->add_option("-a,--asm", asm_root, "Directory of the disassembly");
@@ -533,6 +537,15 @@ int main(int argc, char** argv) {
             return value.match ? 0 : 1;
         }
         if (disasm->parsed()) {
+            std::optional<std::uint32_t> raw_base;
+            if (!raw_base_text.empty()) {
+                const auto parsed = parse_cli_u32(raw_base_text);
+                if (!parsed) {
+                    fmt::print(stderr, "--base {}\n", parsed.message());
+                    return 2;
+                }
+                raw_base = parsed.value();
+            }
             const bool separate = exe_inputs.size() > 1;
             for (const auto& exe_input : exe_inputs) {
                 const auto exe_path = psd::path_from_utf8(exe_input);
@@ -541,11 +554,20 @@ int main(int argc, char** argv) {
                     fmt::print(stderr, "{}\n", bytes.message());
                     return 1;
                 }
+                const auto header = psd::parse_psx_exe_header(bytes.value());
+                std::optional<std::uint32_t> raw_load;
+                if (!header) {
+                    if (!raw_base) {
+                        fmt::print(stderr, "{} is not a PS-X EXE and needs --base\n", exe_input);
+                        return 2;
+                    }
+                    raw_load = raw_base;
+                }
                 auto destination = psd::path_from_utf8(output);
                 if (separate) {
                     destination /= exe_path.filename();
                 }
-                const auto layout = psd::write_psx_disassembly(destination, bytes.value());
+                const auto layout = psd::write_psx_disassembly(destination, bytes.value(), raw_load);
                 if (!layout) {
                     fmt::print(stderr, "{}\n", layout.message());
                     return 1;

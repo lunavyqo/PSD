@@ -1200,6 +1200,68 @@ std::string source_path(const Assembler& tools, const std::filesystem::path& pat
 
 }  // namespace
 
+Result<std::uint32_t> script_payload_address(const std::filesystem::path& assembly) {
+    const auto bytes = read_binary_file(assembly / "executable.ld");
+    if (!bytes) {
+        return bytes.error();
+    }
+    const std::string text(reinterpret_cast<const char*>(bytes.value().data()), bytes.value().size());
+    const auto marker = std::string(".payload 0x");
+    const auto at = text.find(marker);
+    if (at == std::string::npos) {
+        return Error{"executable.ld does not name a payload address"};
+    }
+    const auto start = at + marker.size();
+    if (start + 8U > text.size()) {
+        return Error{"executable.ld payload address is truncated"};
+    }
+    std::uint32_t value = 0;
+    for (std::size_t index = 0; index < 8U; ++index) {
+        const auto character = text[start + index];
+        int digit = -1;
+        if (character >= '0' && character <= '9') {
+            digit = character - '0';
+        } else if (character >= 'a' && character <= 'f') {
+            digit = character - 'a' + 10;
+        } else if (character >= 'A' && character <= 'F') {
+            digit = character - 'A' + 10;
+        }
+        if (digit < 0) {
+            return Error{"executable.ld payload address is not hex"};
+        }
+        value = (value << 4U) | static_cast<std::uint32_t>(digit);
+    }
+    return value;
+}
+
+bool section_emits_bytes(std::string_view text) {
+    std::size_t cursor = 0;
+    while (cursor <= text.size()) {
+        auto end = text.find('\n', cursor);
+        if (end == std::string_view::npos) {
+            end = text.size();
+        }
+        auto line = text.substr(cursor, end - cursor);
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r')) {
+            line.remove_prefix(1);
+        }
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) {
+            line.remove_suffix(1);
+        }
+        const auto directive = line.starts_with(".word") || line.starts_with(".byte") || line.starts_with(".half") ||
+                               line.starts_with(".ascii") || line.starts_with(".asciz");
+        const auto instruction = !line.empty() && line.back() != ':' && !line.starts_with('.') && !line.starts_with('#');
+        if (directive || instruction) {
+            return true;
+        }
+        if (end == text.size()) {
+            break;
+        }
+        cursor = end + 1U;
+    }
+    return false;
+}
+
 Result<PsxCheck> check_with_psyq(const std::filesystem::path& assembly, std::span<const std::uint8_t> executable) {
     struct Part {
         const char* source;
@@ -1229,8 +1291,17 @@ Result<PsxCheck> check_with_psyq(const std::filesystem::path& assembly, std::spa
         return linker_result.error();
     }
     const auto header = parse_psx_exe_header(executable);
-    if (!header) {
-        return header.error();
+    std::uint32_t load_addr = 0;
+    std::uint32_t header_size = 0x800U;
+    if (header) {
+        load_addr = header.value().load_addr;
+    } else {
+        const auto scripted = script_payload_address(assembly);
+        if (!scripted) {
+            return scripted.error();
+        }
+        load_addr = scripted.value();
+        header_size = 0;
     }
 
     static std::atomic<unsigned> next_work{0};
@@ -1260,6 +1331,10 @@ Result<PsxCheck> check_with_psyq(const std::filesystem::path& assembly, std::spa
         const auto text = aspsx_source(source_bytes.empty()
                                            ? std::string_view{}
                                            : std::string_view(reinterpret_cast<const char*>(source_bytes.data()), source_bytes.size()));
+        if (!section_emits_bytes(text)) {
+            part.size = 0;
+            continue;
+        }
         {
             std::ofstream out(work.path / part.source, std::ios::binary);
             if (!out) {
@@ -1291,10 +1366,10 @@ Result<PsxCheck> check_with_psyq(const std::filesystem::path& assembly, std::spa
         if (index == 0U) {
             part.org = 0;
         } else {
-            if (file_offset < 0x800U) {
+            if (file_offset < header_size) {
                 return Error{"assembly header is shorter than a PS-X EXE header"};
             }
-            const auto org = static_cast<std::uint64_t>(header.value().load_addr) + (file_offset - 0x800U);
+            const auto org = static_cast<std::uint64_t>(load_addr) + (file_offset - header_size);
             if (org > 0xFFFFFFFFULL || (part.size != 0U && org < parts[0].size)) {
                 return Error{"PS-X load address overlaps the assembled header"};
             }

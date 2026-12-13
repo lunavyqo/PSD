@@ -138,6 +138,27 @@ TEST_CASE("ps-x functions keep an early return inside the same function") {
     CHECK(lines == "800100A0 0000001C entry_800100A0\n800100BC 00000008 func_800100BC\n800100CC 0000001C func_800100CC\n");
 }
 
+TEST_CASE("raw image disassembly counts bytes from the start of the file") {
+    const auto exe = executable_with_functions();
+    const std::vector<std::uint8_t> image(exe.begin() + 0x800, exe.end());
+    const auto functions = psd::find_psx_functions(image, 0x80010000U);
+    REQUIRE(functions.ok());
+    CHECK(functions.value().size() >= 1);
+    const auto directory = std::filesystem::temp_directory_path() / "psd-raw-synthetic";
+    const auto written = psd::write_psx_disassembly(directory, image, 0x80010000U);
+    REQUIRE(written.ok());
+    CHECK(written.value().header_size == 0);
+    CHECK(written.value().load_addr == 0x80010000U);
+    const auto text = psd::read_binary_file(directory / "text.s");
+    REQUIRE(text.ok());
+    const auto listing = std::string(text.value().begin(), text.value().end());
+    CHECK(listing.find("/* A0 800100A0 ") != std::string::npos);
+    const auto header = psd::read_binary_file(directory / "header.s");
+    REQUIRE(header.ok());
+    const auto header_text = std::string(header.value().begin(), header.value().end());
+    CHECK(header_text.find(".word") == std::string::npos);
+}
+
 TEST_CASE("a jump or prologue inside a function does not start another one") {
     std::vector<std::uint8_t> bytes(0x800, 0);
     const char magic[] = {'P', 'S', '-', 'X', ' ', 'E', 'X', 'E'};
