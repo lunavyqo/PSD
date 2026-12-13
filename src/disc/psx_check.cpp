@@ -700,9 +700,48 @@ bool keeps_delay_slot(std::string_view text) {
     return trimmed.empty() || trimmed.back() == ':' || trimmed.front() == '.';
 }
 
+std::optional<std::string> cop_load_destination(std::string_view text) {
+    const auto trimmed = trim_view(text);
+    const auto space = trimmed.find_first_of(" \t");
+    if (space == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto operation = trimmed.substr(0, space);
+    if (operation != "mfc0" && operation != "cfc0" && operation != "mfc1" && operation != "cfc1" && operation != "mfc2" &&
+        operation != "cfc2" && operation != "mfc3" && operation != "cfc3") {
+        return std::nullopt;
+    }
+    const auto parts = split_arguments(trim_view(trimmed.substr(space)));
+    if (parts.size() < 2U || parts[0].empty() || parts[0][0] != '$') {
+        return std::nullopt;
+    }
+    return parts[0];
+}
+
+std::optional<std::string> cop_mem_register(std::string_view text) {
+    const auto trimmed = trim_view(text);
+    const auto space = trimmed.find_first_of(" \t");
+    if (space == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto operation = trimmed.substr(0, space);
+    if (operation != "swc0" && operation != "lwc0" && operation != "swc1" && operation != "lwc1" && operation != "swc2" &&
+        operation != "lwc2" && operation != "swc3" && operation != "lwc3") {
+        return std::nullopt;
+    }
+    const auto parts = split_arguments(trim_view(trimmed.substr(space)));
+    if (parts.size() < 2U || parts[0].empty() || parts[0][0] != '$') {
+        return std::nullopt;
+    }
+    return parts[0];
+}
+
 std::string aspsx_source(std::string_view source) {
-    std::string out;
-    bool delay_slot = false;
+    struct Line {
+        std::string text;
+        std::optional<std::uint32_t> word;
+    };
+    std::vector<Line> lines;
     std::size_t cursor = 0;
     while (cursor <= source.size()) {
         auto end = source.find('\n', cursor);
@@ -710,27 +749,47 @@ std::string aspsx_source(std::string_view source) {
             end = source.size();
         }
         const auto raw = source.substr(cursor, end - cursor);
-        const auto word = comment_word(raw);
-        auto line = rename_registers(strip_block_comments(raw));
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
+        auto text = rename_registers(strip_block_comments(raw));
+        if (!text.empty() && text.back() == '\r') {
+            text.pop_back();
         }
-        if (const auto rewritten = rewrite_instruction(trim_view(line))) {
-            line = rewritten.value();
+        if (const auto rewritten = rewrite_instruction(trim_view(text))) {
+            text = rewritten.value();
         }
-        const auto transfer = control_transfer(line);
-        if (delay_slot && transfer && word) {
-            line = word_directive(word.value());
-        }
-        out += line;
-        out += "\r\n";
-        if (!keeps_delay_slot(line)) {
-            delay_slot = control_transfer(line);
-        }
+        lines.push_back({std::move(text), comment_word(raw)});
         if (end == source.size()) {
             break;
         }
         cursor = end + 1U;
+    }
+
+    std::string out;
+    bool delay_slot = false;
+    for (std::size_t index = 0; index < lines.size(); ++index) {
+        auto& line = lines[index];
+        const auto transfer = control_transfer(line.text);
+        bool cop_hazard = false;
+        if (const auto load_reg = cop_load_destination(line.text)) {
+            for (std::size_t next = index + 1U; next < lines.size(); ++next) {
+                if (keeps_delay_slot(lines[next].text)) {
+                    if (is_mnemonic(trim_view(lines[next].text), ".word")) {
+                        break;
+                    }
+                    continue;
+                }
+                const auto mem_reg = cop_mem_register(lines[next].text);
+                cop_hazard = mem_reg && mem_reg.value() == load_reg.value();
+                break;
+            }
+        }
+        if (((delay_slot && transfer) || cop_hazard) && line.word) {
+            line.text = word_directive(line.word.value());
+        }
+        out += line.text;
+        out += "\r\n";
+        if (!keeps_delay_slot(line.text)) {
+            delay_slot = control_transfer(line.text);
+        }
     }
     return out;
 }
@@ -1442,6 +1501,10 @@ Result<PsxCheck> check_with_gnu(const std::filesystem::path& assembly, std::span
     }
     check.match = true;
     return check;
+}
+
+std::string format_aspsx_source(std::string_view source) {
+    return aspsx_source(source);
 }
 
 Result<PsxCheck> check_psx_assembly(const std::filesystem::path& assembly, std::span<const std::uint8_t> executable) {
