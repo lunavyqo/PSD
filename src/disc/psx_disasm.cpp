@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <iterator>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -28,8 +29,8 @@ std::uint32_t read_word(std::span<const std::uint8_t> bytes, std::size_t offset)
            (static_cast<std::uint32_t>(bytes[offset + 3]) << 24U);
 }
 
-std::uint32_t payload_address(std::uint32_t load_addr, std::size_t file_offset) {
-    return load_addr + static_cast<std::uint32_t>(file_offset - kHeaderSize);
+std::uint32_t payload_address(std::uint32_t load_addr, std::size_t file_offset, std::uint32_t header_size) {
+    return load_addr + static_cast<std::uint32_t>(file_offset - header_size);
 }
 
 struct TextSpan {
@@ -38,18 +39,18 @@ struct TextSpan {
     std::uint32_t end = 0;
 };
 
-TextSpan find_text_span(std::span<const std::uint8_t> bytes) {
+TextSpan find_text_span(std::span<const std::uint8_t> bytes, std::uint32_t header_size) {
     TextSpan span;
-    if (bytes.size() < static_cast<std::size_t>(kHeaderSize) + 4U) {
+    if (bytes.size() < static_cast<std::size_t>(header_size) + 4U) {
         return span;
     }
-    const auto count = (bytes.size() - kHeaderSize) / 4U;
+    const auto count = (bytes.size() - header_size) / 4U;
     int changes = 0;
     int valid = 0;
     bool in_text = false;
     std::string previous;
     for (std::size_t index = 0; index < count; ++index) {
-        const auto offset = kHeaderSize + static_cast<std::uint32_t>(index * 4U);
+        const auto offset = header_size + static_cast<std::uint32_t>(index * 4U);
         const auto decoded = disassemble_mips(read_word(bytes, offset), 0);
         if (in_text) {
             if (!decoded.text_like) {
@@ -70,7 +71,7 @@ TextSpan find_text_span(std::span<const std::uint8_t> bytes) {
         if (changes > kOpcodeChanges) {
             in_text = true;
             const auto start_index = index + 1U - static_cast<std::size_t>(valid);
-            span.begin = kHeaderSize + static_cast<std::uint32_t>(start_index * 4U);
+            span.begin = header_size + static_cast<std::uint32_t>(start_index * 4U);
         }
         previous = decoded.opcode;
     }
@@ -78,10 +79,63 @@ TextSpan find_text_span(std::span<const std::uint8_t> bytes) {
         return span;
     }
     if (span.end == 0) {
-        span.end = kHeaderSize + static_cast<std::uint32_t>(count * 4U);
+        span.end = header_size + static_cast<std::uint32_t>(count * 4U);
     }
     span.found = span.end > span.begin;
     return span;
+}
+
+TextSpan find_longest_text_span(std::span<const std::uint8_t> bytes, std::uint32_t header_size) {
+    TextSpan best;
+    if (bytes.size() < static_cast<std::size_t>(header_size) + 4U) {
+        return best;
+    }
+    const auto count = (bytes.size() - header_size) / 4U;
+    int changes = 0;
+    int valid = 0;
+    bool in_text = false;
+    std::uint32_t run_begin = 0;
+    std::string previous;
+    const auto close_run = [&](std::uint32_t run_end) {
+        if (run_end > run_begin && (!best.found || run_end - run_begin > best.end - best.begin)) {
+            best.begin = run_begin;
+            best.end = run_end;
+            best.found = true;
+        }
+        in_text = false;
+        changes = 0;
+        valid = 0;
+        previous.clear();
+    };
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto offset = header_size + static_cast<std::uint32_t>(index * 4U);
+        const auto decoded = disassemble_mips(read_word(bytes, offset), 0);
+        if (in_text) {
+            if (!decoded.text_like) {
+                close_run(offset);
+            }
+            continue;
+        }
+        if (decoded.text_like) {
+            ++valid;
+            if (previous != decoded.opcode && decoded.opcode != "nop") {
+                ++changes;
+            }
+        } else {
+            changes = 0;
+            valid = 0;
+        }
+        if (changes > kOpcodeChanges) {
+            in_text = true;
+            const auto start_index = index + 1U - static_cast<std::size_t>(valid);
+            run_begin = header_size + static_cast<std::uint32_t>(start_index * 4U);
+        }
+        previous = decoded.opcode;
+    }
+    if (in_text) {
+        close_run(header_size + static_cast<std::uint32_t>(count * 4U));
+    }
+    return best;
 }
 
 std::uint32_t find_gp(std::span<const std::uint8_t> bytes, std::uint32_t file_offset) {
@@ -227,11 +281,15 @@ std::int32_t sign_extend_16(std::uint32_t word) {
     return static_cast<std::int32_t>(static_cast<std::int16_t>(word & 0xFFFFU));
 }
 
-bool read_mapped_word(std::span<const std::uint8_t> exe, std::uint32_t load_addr, std::uint32_t address, std::uint32_t& value) {
+bool read_mapped_word(std::span<const std::uint8_t> exe,
+                      std::uint32_t load_addr,
+                      std::uint32_t address,
+                      std::uint32_t& value,
+                      std::uint32_t header_size) {
     if (address < load_addr) {
         return false;
     }
-    const auto offset = static_cast<std::uint64_t>(address - load_addr) + kHeaderSize;
+    const auto offset = static_cast<std::uint64_t>(address - load_addr) + header_size;
     if (offset + 4U > exe.size()) {
         return false;
     }
@@ -267,7 +325,11 @@ void write_register(RegValue regs[32], std::uint32_t index, bool known, std::uin
     regs[index].value = value;
 }
 
-void track_register(RegValue regs[32], std::uint32_t word, std::span<const std::uint8_t> exe, std::uint32_t load_addr) {
+void track_register(RegValue regs[32],
+                    std::uint32_t word,
+                    std::span<const std::uint8_t> exe,
+                    std::uint32_t load_addr,
+                    std::uint32_t header_size) {
     const auto operation = opcode(word);
     const auto source = register_s(word);
     const auto target = register_t(word);
@@ -308,7 +370,7 @@ void track_register(RegValue regs[32], std::uint32_t word, std::span<const std::
     if (operation == 0x23U) {
         std::uint32_t loaded = 0;
         const auto address = (source == 0 ? 0 : regs[source].value) + immediate;
-        if ((source == 0 || regs[source].known) && read_mapped_word(exe, load_addr, address, loaded)) {
+        if ((source == 0 || regs[source].known) && read_mapped_word(exe, load_addr, address, loaded, header_size)) {
             write_register(regs, target, true, loaded);
         } else {
             write_register(regs, target, false, 0);
@@ -378,11 +440,12 @@ void write_words(std::ostream& out,
                  std::size_t begin,
                  std::size_t end,
                  std::uint32_t load_addr,
-                 bool in_payload) {
+                 bool in_payload,
+                 std::uint32_t header_size) {
     auto offset = begin;
     while (offset + 4U <= end) {
         const auto word = read_word(bytes, offset);
-        const auto address = in_payload ? payload_address(load_addr, offset) : static_cast<std::uint32_t>(offset);
+        const auto address = in_payload ? payload_address(load_addr, offset, header_size) : static_cast<std::uint32_t>(offset);
         out << fmt::format("    /* {:X} {:08X} {:08X} */  .word 0x{:08X}\n", offset, address, word, word);
         offset += 4U;
     }
@@ -415,11 +478,15 @@ bool covered_by_function(std::span<const PsxFunction> functions, std::uint32_t a
     return address >= function.address && address < function.address + function.size;
 }
 
-std::uint32_t string_extent(std::span<const std::uint8_t> exe, std::uint32_t load_addr, std::uint32_t address, std::uint32_t image_end) {
+std::uint32_t string_extent(std::span<const std::uint8_t> exe,
+                          std::uint32_t load_addr,
+                          std::uint32_t address,
+                          std::uint32_t image_end,
+                          std::uint32_t header_size) {
     if (address < load_addr || address >= image_end) {
         return 0;
     }
-    const auto origin = static_cast<std::size_t>(kHeaderSize) + (address - load_addr);
+    const auto origin = static_cast<std::size_t>(header_size) + (address - load_addr);
     std::uint32_t chars = 0;
     std::uint32_t count = 0;
     while (address + count < image_end) {
@@ -447,11 +514,15 @@ std::uint32_t string_extent(std::span<const std::uint8_t> exe, std::uint32_t loa
     return 0;
 }
 
-bool pointer_word(std::span<const std::uint8_t> exe, std::uint32_t load_addr, std::uint32_t image_end, std::uint32_t address) {
+bool pointer_word(std::span<const std::uint8_t> exe,
+                  std::uint32_t load_addr,
+                  std::uint32_t image_end,
+                  std::uint32_t address,
+                  std::uint32_t header_size) {
     if ((address % 4U) != 0 || address < load_addr || static_cast<std::uint64_t>(address) + 4U > image_end) {
         return false;
     }
-    const auto word = read_word(exe, static_cast<std::size_t>(kHeaderSize) + (address - load_addr));
+    const auto word = read_word(exe, static_cast<std::size_t>(header_size) + (address - load_addr));
     return word >= load_addr && word < image_end && (word % 4U) == 0;
 }
 
@@ -478,10 +549,11 @@ void write_labeled(std::ostream& out,
                    std::uint32_t load_addr,
                    const std::vector<SymbolLabel>& labels,
                    std::size_t& label_at,
-                   bool disassemble) {
+                   bool disassemble,
+                   std::uint32_t header_size) {
     auto offset = begin;
     while (offset < end) {
-        const auto address = payload_address(load_addr, offset);
+        const auto address = payload_address(load_addr, offset, header_size);
         while (label_at < labels.size() && labels[label_at].address < address) {
             ++label_at;
         }
@@ -515,21 +587,29 @@ void write_labeled(std::ostream& out,
 
 }  // namespace
 
-Result<PsxCodeLayout> inspect_psx_code(std::span<const std::uint8_t> exe) {
-    const auto header = parse_psx_exe_header(exe);
-    if (!header) {
-        return header.error();
-    }
+Result<PsxCodeLayout> inspect_psx_code(std::span<const std::uint8_t> exe, std::optional<std::uint32_t> raw_load) {
     PsxCodeLayout layout;
-    layout.load_addr = header.value().load_addr;
-    layout.entry = header.value().initial_pc;
-    const auto span = find_text_span(exe);
+    if (raw_load) {
+        layout.header_size = 0;
+        layout.load_addr = raw_load.value();
+        layout.entry = 0;
+    } else {
+        const auto header = parse_psx_exe_header(exe);
+        if (!header) {
+            return header.error();
+        }
+        layout.header_size = kHeaderSize;
+        layout.load_addr = header.value().load_addr;
+        layout.entry = header.value().initial_pc;
+    }
+    const auto span = layout.header_size == 0 ? find_longest_text_span(exe, layout.header_size)
+                                              : find_text_span(exe, layout.header_size);
     layout.found_text = span.found;
     layout.text_begin = span.begin;
     layout.text_end = span.end;
     if (span.found && layout.entry >= layout.load_addr) {
         const auto delta = layout.entry - layout.load_addr;
-        const auto file_offset = kHeaderSize + delta;
+        const auto file_offset = layout.header_size + delta;
         if (delta % 4U == 0 && static_cast<std::size_t>(file_offset) + 4U <= exe.size()) {
             layout.gp = find_gp(exe, file_offset);
         }
@@ -537,8 +617,8 @@ Result<PsxCodeLayout> inspect_psx_code(std::span<const std::uint8_t> exe) {
     return layout;
 }
 
-Result<std::vector<PsxFunction>> find_psx_functions(std::span<const std::uint8_t> exe) {
-    const auto layout_result = inspect_psx_code(exe);
+Result<std::vector<PsxFunction>> find_psx_functions(std::span<const std::uint8_t> exe, std::optional<std::uint32_t> raw_load) {
+    const auto layout_result = inspect_psx_code(exe, raw_load);
     if (!layout_result) {
         return layout_result.error();
     }
@@ -547,13 +627,13 @@ Result<std::vector<PsxFunction>> find_psx_functions(std::span<const std::uint8_t
     if (!layout.found_text) {
         return functions;
     }
-    const auto text_address = payload_address(layout.load_addr, layout.text_begin);
-    const auto text_limit = payload_address(layout.load_addr, layout.text_end);
+    const auto text_address = payload_address(layout.load_addr, layout.text_begin, layout.header_size);
+    const auto text_limit = payload_address(layout.load_addr, layout.text_end, layout.header_size);
     std::vector<CodeWord> words;
     words.reserve((layout.text_end - layout.text_begin) / 4U);
     for (std::size_t offset = layout.text_begin; offset + 4U <= layout.text_end; offset += 4U) {
         CodeWord code;
-        code.address = payload_address(layout.load_addr, offset);
+        code.address = payload_address(layout.load_addr, offset, layout.header_size);
         code.word = read_word(exe, offset);
         words.push_back(code);
     }
@@ -651,7 +731,7 @@ Result<std::vector<PsxFunction>> find_psx_functions(std::span<const std::uint8_t
                 }
             }
         }
-        track_register(registers, code.word, exe, layout.load_addr);
+        track_register(registers, code.word, exe, layout.load_addr, layout.header_size);
         if (code.delay_slot) {
             continue;
         }
@@ -737,17 +817,20 @@ Result<std::vector<PsxFunction>> find_psx_functions(std::span<const std::uint8_t
     return functions;
 }
 
-Result<std::vector<PsxData>> find_psx_data(std::span<const std::uint8_t> exe, std::span<const PsxFunction> functions) {
-    const auto layout_result = inspect_psx_code(exe);
+Result<std::vector<PsxData>> find_psx_data(std::span<const std::uint8_t> exe,
+                                            std::span<const PsxFunction> functions,
+                                            std::optional<std::uint32_t> raw_load) {
+    const auto layout_result = inspect_psx_code(exe, raw_load);
     if (!layout_result) {
         return layout_result.error();
     }
     std::vector<PsxData> data;
-    if (exe.size() <= kHeaderSize) {
+    const auto header_size = layout_result.value().header_size;
+    if (exe.size() <= header_size) {
         return data;
     }
     const auto load_addr = layout_result.value().load_addr;
-    const auto image_end = load_addr + static_cast<std::uint32_t>(exe.size() - kHeaderSize);
+    const auto image_end = load_addr + static_cast<std::uint32_t>(exe.size() - header_size);
     std::vector<PsxFunction> ordered(functions.begin(), functions.end());
     std::sort(ordered.begin(), ordered.end(), [](const PsxFunction& left, const PsxFunction& right) { return left.address < right.address; });
     const auto inside = [&](std::uint32_t address) { return covered_by_function(ordered, address); };
@@ -759,7 +842,7 @@ Result<std::vector<PsxData>> find_psx_data(std::span<const std::uint8_t> exe, st
             ++address;
             continue;
         }
-        const auto extent = string_extent(exe, load_addr, address, image_end);
+        const auto extent = string_extent(exe, load_addr, address, image_end, header_size);
         if (extent >= 5U && !inside(address)) {
             auto clipped = address + extent;
             for (const auto& function : ordered) {
@@ -788,18 +871,18 @@ Result<std::vector<PsxData>> find_psx_data(std::span<const std::uint8_t> exe, st
         return address >= range.first && address < range.second;
     };
     for (std::uint32_t address = load_addr; address + 4U <= image_end; address += 4U) {
-        if (inside(address) || in_string(address) || !pointer_word(exe, load_addr, image_end, address)) {
+        if (inside(address) || in_string(address) || !pointer_word(exe, load_addr, image_end, address, header_size)) {
             continue;
         }
         const auto previous = address - 4U;
-        if (address > load_addr && !inside(previous) && pointer_word(exe, load_addr, image_end, previous)) {
+        if (address > load_addr && !inside(previous) && pointer_word(exe, load_addr, image_end, previous, header_size)) {
             continue;
         }
         bounds.insert(address);
     }
     if (layout_result.value().found_text) {
-        const auto text_address = payload_address(load_addr, layout_result.value().text_begin);
-        const auto text_limit = payload_address(load_addr, layout_result.value().text_end);
+        const auto text_address = payload_address(load_addr, layout_result.value().text_begin, header_size);
+        const auto text_limit = payload_address(load_addr, layout_result.value().text_end, header_size);
         if (text_address > load_addr && text_address < image_end && !inside(text_address)) {
             bounds.insert(text_address);
         }
@@ -812,7 +895,7 @@ Result<std::vector<PsxData>> find_psx_data(std::span<const std::uint8_t> exe, st
         for (std::uint32_t index = 0; index < count; ++index) {
             const auto offset = layout_result.value().text_begin + index * 4U;
             words[index] = read_word(exe, offset);
-            addresses[index] = payload_address(load_addr, offset);
+            addresses[index] = payload_address(load_addr, offset, header_size);
         }
         const auto add_ref = [&](std::uint32_t address) {
             if (address >= load_addr && address < image_end && !inside(address)) {
@@ -868,21 +951,21 @@ Result<std::vector<PsxData>> find_psx_data(std::span<const std::uint8_t> exe, st
         if (bound != bounds.end() && *bound < limit) {
             limit = *bound;
         }
-        const auto extent = string_extent(exe, load_addr, address, image_end);
+        const auto extent = string_extent(exe, load_addr, address, image_end, header_size);
         const auto is_string = extent >= 5U;
         std::uint32_t symbol_end = limit;
         if (is_string) {
             symbol_end = std::min(address + extent, limit);
-        } else if (pointer_word(exe, load_addr, image_end, address)) {
+        } else if (pointer_word(exe, load_addr, image_end, address, header_size)) {
             symbol_end = address;
-            while (symbol_end + 4U <= limit && pointer_word(exe, load_addr, image_end, symbol_end)) {
+            while (symbol_end + 4U <= limit && pointer_word(exe, load_addr, image_end, symbol_end, header_size)) {
                 if (symbol_end != address && bounds.contains(symbol_end)) {
                     break;
                 }
                 symbol_end += 4U;
             }
             if (symbol_end + 4U <= limit && !bounds.contains(symbol_end)) {
-                const auto word = read_word(exe, static_cast<std::size_t>(kHeaderSize) + (symbol_end - load_addr));
+                const auto word = read_word(exe, static_cast<std::size_t>(header_size) + (symbol_end - load_addr));
                 if (word == 0) {
                     symbol_end += 4U;
                 }
@@ -905,18 +988,20 @@ Result<std::vector<PsxData>> find_psx_data(std::span<const std::uint8_t> exe, st
     return data;
 }
 
-Result<PsxCodeLayout> write_psx_disassembly(const std::filesystem::path& directory, std::span<const std::uint8_t> exe) {
-    const auto layout_result = inspect_psx_code(exe);
+Result<PsxCodeLayout> write_psx_disassembly(const std::filesystem::path& directory,
+                                           std::span<const std::uint8_t> exe,
+                                           std::optional<std::uint32_t> raw_load) {
+    const auto layout_result = inspect_psx_code(exe, raw_load);
     if (!layout_result) {
         return layout_result.error();
     }
     auto layout = layout_result.value();
-    const auto functions_result = find_psx_functions(exe);
+    const auto functions_result = find_psx_functions(exe, raw_load);
     if (!functions_result) {
         return functions_result.error();
     }
     const auto& functions = functions_result.value();
-    const auto data_result = find_psx_data(exe, functions);
+    const auto data_result = find_psx_data(exe, functions, raw_load);
     if (!data_result) {
         return data_result.error();
     }
@@ -951,7 +1036,7 @@ Result<PsxCodeLayout> write_psx_disassembly(const std::filesystem::path& directo
             return opened.error();
         }
         out << ".section .header, \"a\"\n\n";
-        write_words(out, exe, 0, kHeaderSize, layout.load_addr, false);
+        write_words(out, exe, 0, layout.header_size, layout.load_addr, false, layout.header_size);
     }
     {
         std::ofstream out;
@@ -959,7 +1044,7 @@ Result<PsxCodeLayout> write_psx_disassembly(const std::filesystem::path& directo
             return opened.error();
         }
         out << ".section .rodata, \"a\"\n\n";
-        write_labeled(out, exe, kHeaderSize, text_begin, layout.load_addr, labels, label_at, false);
+        write_labeled(out, exe, layout.header_size, text_begin, layout.load_addr, labels, label_at, false, layout.header_size);
     }
     {
         std::ofstream out;
@@ -967,7 +1052,7 @@ Result<PsxCodeLayout> write_psx_disassembly(const std::filesystem::path& directo
             return opened.error();
         }
         out << ".set noreorder\n.set nomacro\n.set noat\n.section .text, \"ax\"\n\n";
-        write_labeled(out, exe, text_begin, text_end, layout.load_addr, labels, label_at, true);
+        write_labeled(out, exe, text_begin, text_end, layout.load_addr, labels, label_at, true, layout.header_size);
     }
     {
         std::ofstream out;
@@ -993,32 +1078,51 @@ Result<PsxCodeLayout> write_psx_disassembly(const std::filesystem::path& directo
             return opened.error();
         }
         out << ".section .data, \"wa\"\n\n";
-        write_labeled(out, exe, text_end, payload_end, layout.load_addr, labels, label_at, false);
+        write_labeled(out, exe, text_end, payload_end, layout.load_addr, labels, label_at, false, layout.header_size);
     }
     {
         std::ofstream out;
         if (auto opened = open_text(out, directory / "executable.ld"); !opened) {
             return opened.error();
         }
-        out << fmt::format(
-            "SECTIONS\n"
-            "{{\n"
-            "    .header : AT(0) SUBALIGN(2)\n"
-            "    {{\n"
-            "        *(.header)\n"
-            "    }}\n"
-            "    .payload 0x{load:08X} : AT(SIZEOF(.header)) SUBALIGN(2)\n"
-            "    {{\n"
-            "        *(.rodata)\n"
-            "        *(.text)\n"
-            "        *(.data)\n"
-            "    }}\n"
-            "    /DISCARD/ :\n"
-            "    {{\n"
-            "        *(*)\n"
-            "    }}\n"
-            "}}\n",
-            fmt::arg("load", layout.load_addr));
+        if (layout.header_size == 0) {
+            out << fmt::format(
+                "SECTIONS\n"
+                "{{\n"
+                "    .payload 0x{load:08X} : AT(0) SUBALIGN(2)\n"
+                "    {{\n"
+                "        *(.header)\n"
+                "        *(.rodata)\n"
+                "        *(.text)\n"
+                "        *(.data)\n"
+                "    }}\n"
+                "    /DISCARD/ :\n"
+                "    {{\n"
+                "        *(*)\n"
+                "    }}\n"
+                "}}\n",
+                fmt::arg("load", layout.load_addr));
+        } else {
+            out << fmt::format(
+                "SECTIONS\n"
+                "{{\n"
+                "    .header : AT(0) SUBALIGN(2)\n"
+                "    {{\n"
+                "        *(.header)\n"
+                "    }}\n"
+                "    .payload 0x{load:08X} : AT(SIZEOF(.header)) SUBALIGN(2)\n"
+                "    {{\n"
+                "        *(.rodata)\n"
+                "        *(.text)\n"
+                "        *(.data)\n"
+                "    }}\n"
+                "    /DISCARD/ :\n"
+                "    {{\n"
+                "        *(*)\n"
+                "    }}\n"
+                "}}\n",
+                fmt::arg("load", layout.load_addr));
+        }
     }
     return layout;
 }

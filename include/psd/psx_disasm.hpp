@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -18,6 +19,7 @@ struct PsxCodeLayout {
     std::uint32_t gp = 0;
     std::uint32_t function_count = 0;
     std::uint32_t data_count = 0;
+    std::uint32_t header_size = 0x800;
     bool found_text = false;
 };
 
@@ -37,7 +39,9 @@ struct PsxData {
 // run of MIPS words with more than 32 opcode changes, through the first word
 // that is not a MIPS I or COP2 encoding. That rule comes from splat, which is
 // MIT, Copyright (c) 2021 Ethan Roseman and contributors.
-[[nodiscard]] Result<PsxCodeLayout> inspect_psx_code(std::span<const std::uint8_t> exe);
+// raw_load is the address of byte 0 when the file has no PS-X EXE header.
+[[nodiscard]] Result<PsxCodeLayout> inspect_psx_code(std::span<const std::uint8_t> exe,
+                                                    std::optional<std::uint32_t> raw_load = std::nullopt);
 
 // A function starts where control cannot fall in from the previous instruction:
 // after jr $ra and its delay slot, after a non-instruction word that is not a
@@ -48,18 +52,21 @@ struct PsxData {
 // stub separate. j adds a target only when that address is already a boundary.
 // A jalr target is recovered when its register holds a constant address or a
 // word loaded from one. The name is entry_XXXXXXXX or func_XXXXXXXX.
-[[nodiscard]] Result<std::vector<PsxFunction>> find_psx_functions(std::span<const std::uint8_t> exe);
+[[nodiscard]] Result<std::vector<PsxFunction>> find_psx_functions(std::span<const std::uint8_t> exe,
+                                                                  std::optional<std::uint32_t> raw_load = std::nullopt);
 
 // The load image outside those functions. A C string is str_XXXXXXXX. Any other
 // run is data_XXXXXXXX. The run ends at the next string, pointer table, address
 // the code materializes, function, or text boundary.
 [[nodiscard]] Result<std::vector<PsxData>> find_psx_data(std::span<const std::uint8_t> exe,
-                                                        std::span<const PsxFunction> functions);
+                                                        std::span<const PsxFunction> functions,
+                                                        std::optional<std::uint32_t> raw_load = std::nullopt);
 
 // Write header.s, rodata.s, text.s, data.s, executable.ld, functions.txt, and
 // data.txt. The listing does not target one assembler. Each list line is
 // address, size, name.
 [[nodiscard]] Result<PsxCodeLayout> write_psx_disassembly(const std::filesystem::path& directory,
-                                                         std::span<const std::uint8_t> exe);
+                                                         std::span<const std::uint8_t> exe,
+                                                         std::optional<std::uint32_t> raw_load = std::nullopt);
 
 }  // namespace psd
