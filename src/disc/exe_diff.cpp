@@ -13,6 +13,14 @@
 namespace psd {
 namespace {
 
+struct NormalizedReloc {
+    PsyqRelocKind kind = PsyqRelocKind::Other;
+    std::uint8_t type = 0;
+    bool local_section = false;
+    std::string target;
+    std::int64_t offset = 0;
+};
+
 struct Insn {
     std::uint32_t offset = 0;
     std::uint32_t word = 0;
@@ -21,6 +29,7 @@ struct Insn {
     std::string opcode;
     std::string text;
     std::vector<PsyqRelocation> relocs;
+    std::vector<NormalizedReloc> norm_relocs;
 };
 
 enum class EditKind { Equal, Delete, Insert };
@@ -31,27 +40,37 @@ struct Edit {
     std::size_t right = 0;
 };
 
-bool same_relocs(const std::vector<PsyqRelocation>& left, const std::vector<PsyqRelocation>& right) {
-    if (left.size() != right.size()) {
+bool same_relocs(const Insn& left, const Insn& right) {
+    if (left.norm_relocs.size() != right.norm_relocs.size()) {
         return false;
     }
-    for (std::size_t index = 0; index < left.size(); ++index) {
-        if (left[index].kind != right[index].kind || left[index].type != right[index].type ||
-            left[index].symbol != right[index].symbol || left[index].addend != right[index].addend) {
+    for (std::size_t index = 0; index < left.norm_relocs.size(); ++index) {
+        const auto& a = left.norm_relocs[index];
+        const auto& b = right.norm_relocs[index];
+        if (a.kind != b.kind || a.type != b.type || a.local_section != b.local_section || a.target != b.target ||
+            a.offset != b.offset) {
             return false;
         }
     }
     return true;
 }
 
+void narrow_mask(std::uint32_t& mask, const Insn& insn);
+
 bool insn_equal(const Insn& left, const Insn& right) {
-    if (left.tail != right.tail || !same_relocs(left.relocs, right.relocs)) {
+    if (left.tail != right.tail || !same_relocs(left, right)) {
         return false;
     }
     if (left.tail) {
         return left.tail_bytes == right.tail_bytes;
     }
-    return left.word == right.word;
+    if (left.relocs.empty()) {
+        return left.word == right.word;
+    }
+    std::uint32_t mask = 0xFFFFFFFFU;
+    narrow_mask(mask, left);
+    narrow_mask(mask, right);
+    return (left.word & mask) == (right.word & mask);
 }
 
 bool has_word_reloc(const Insn& insn) {
@@ -92,7 +111,7 @@ ObjDiffKind classify(const Insn& left, const Insn& right) {
     if (insn_equal(left, right)) {
         return ObjDiffKind::Equal;
     }
-    if (same_operation(left, right) && !same_relocs(left.relocs, right.relocs)) {
+    if (same_operation(left, right) && !same_relocs(left, right)) {
         return ObjDiffKind::Reloc;
     }
     return ObjDiffKind::Instruction;
@@ -138,7 +157,53 @@ void add_space(std::vector<Insn>& insns, std::uint32_t offset, std::uint32_t siz
     insns.push_back(std::move(insn));
 }
 
-std::vector<Insn> insns_between(const PsyqSection& section, std::uint32_t begin, std::uint32_t end) {
+NormalizedReloc normalize_reloc(const PsyqObject& object, const PsyqSection& current_section, std::uint32_t span_begin,
+                                const PsyqRelocation& reloc) {
+    NormalizedReloc out;
+    out.kind = reloc.kind;
+    out.type = reloc.type;
+    const auto current_sec_name = canonical_section_name(current_section.name);
+
+    const PsyqSymbol* defined_match = nullptr;
+    for (const auto& sym : object.symbols) {
+        if (!sym.defined || sym.name != reloc.symbol) {
+            continue;
+        }
+        if (defined_match == nullptr || (defined_match->local && !sym.local)) {
+            defined_match = &sym;
+        }
+    }
+    if (defined_match != nullptr) {
+        for (const auto& sec : object.sections) {
+            if (sec.id == defined_match->section_id) {
+                out.local_section = true;
+                out.target = canonical_section_name(sec.name);
+                out.offset = static_cast<std::int64_t>(defined_match->value) + reloc.addend;
+                if (out.target == current_sec_name) {
+                    out.offset -= static_cast<std::int64_t>(span_begin);
+                }
+                return out;
+            }
+        }
+    }
+    for (const auto& sec : object.sections) {
+        if (sec.name == reloc.symbol || canonical_section_name(sec.name) == reloc.symbol) {
+            out.local_section = true;
+            out.target = canonical_section_name(sec.name);
+            out.offset = reloc.addend;
+            if (out.target == current_sec_name) {
+                out.offset -= static_cast<std::int64_t>(span_begin);
+            }
+            return out;
+        }
+    }
+    out.local_section = false;
+    out.target = reloc.symbol;
+    out.offset = reloc.addend;
+    return out;
+}
+
+std::vector<Insn> insns_between(const PsyqObject& object, const PsyqSection& section, std::uint32_t begin, std::uint32_t end) {
     std::vector<Insn> insns;
     const auto bytes = static_cast<std::uint32_t>(std::min<std::size_t>(section.bytes.size(), 0xFFFFFFFFU));
     if (begin >= end) {
@@ -158,6 +223,10 @@ std::vector<Insn> insns_between(const PsyqSection& section, std::uint32_t begin,
         insn.opcode = decoded.opcode;
         insn.text = decoded.text;
         insn.relocs = relocs_covering(section, cursor, cursor + 4U);
+        insn.norm_relocs.reserve(insn.relocs.size());
+        for (const auto& reloc : insn.relocs) {
+            insn.norm_relocs.push_back(normalize_reloc(object, section, begin, reloc));
+        }
         insns.push_back(std::move(insn));
         cursor += 4U;
     }
@@ -174,6 +243,10 @@ std::vector<Insn> insns_between(const PsyqSection& section, std::uint32_t begin,
             insn.word = (insn.word << 8U) | byte;
         }
         insn.relocs = relocs_covering(section, cursor, stop);
+        insn.norm_relocs.reserve(insn.relocs.size());
+        for (const auto& reloc : insn.relocs) {
+            insn.norm_relocs.push_back(normalize_reloc(object, section, begin, reloc));
+        }
         insns.push_back(std::move(insn));
     }
     if (end > bytes) {
@@ -498,16 +571,17 @@ Result<std::pair<std::uint32_t, std::uint32_t>> symbol_span(const PsyqObject& ob
     return std::pair<std::uint32_t, std::uint32_t>{symbol.value, end};
 }
 
-ObjDiffSection diff_ranges(std::string name, std::string symbol, const PsyqSection* target, std::uint32_t target_begin,
-                           std::uint32_t target_end, const PsyqSection* compiled, std::uint32_t compiled_begin,
-                           std::uint32_t compiled_end, bool one_sided) {
+ObjDiffSection diff_ranges(std::string name, std::string symbol, const PsyqObject& target_obj, const PsyqSection* target,
+                           std::uint32_t target_begin, std::uint32_t target_end, const PsyqObject& compiled_obj,
+                           const PsyqSection* compiled, std::uint32_t compiled_begin, std::uint32_t compiled_end,
+                           bool one_sided) {
     std::vector<Insn> left;
     std::vector<Insn> right;
     if (target != nullptr) {
-        left = insns_between(*target, target_begin, target_end);
+        left = insns_between(target_obj, *target, target_begin, target_end);
     }
     if (compiled != nullptr) {
-        right = insns_between(*compiled, compiled_begin, compiled_end);
+        right = insns_between(compiled_obj, *compiled, compiled_begin, compiled_end);
     }
     ObjDiffSection section;
     section.name = std::move(name);
@@ -634,8 +708,8 @@ Result<ObjDiff> diff_psyq_objects(const PsyqObject& target, const PsyqObject& co
         if (!compiled_span) {
             return compiled_span.error();
         }
-        diff.sections.push_back(diff_ranges(target_section->name, options.symbol, target_section, target_span.value().first,
-                                            target_span.value().second, compiled_section, compiled_span.value().first,
+        diff.sections.push_back(diff_ranges(target_section->name, options.symbol, target, target_section, target_span.value().first,
+                                            target_span.value().second, compiled, compiled_section, compiled_span.value().first,
                                             compiled_span.value().second, false));
     } else {
         std::vector<const PsyqSection*> compiled_used(compiled.sections.size(), nullptr);
@@ -653,10 +727,10 @@ Result<ObjDiff> diff_psyq_objects(const PsyqObject& target, const PsyqObject& co
                 }
             }
             if (other == nullptr) {
-                diff.sections.push_back(diff_ranges(section.name, {}, &section, 0, section_limit(section), nullptr, 0, 0, true));
+                diff.sections.push_back(diff_ranges(section.name, {}, target, &section, 0, section_limit(section), compiled, nullptr, 0, 0, true));
                 continue;
             }
-            diff.sections.push_back(diff_ranges(section.name, {}, &section, 0, section_limit(section), other, 0,
+            diff.sections.push_back(diff_ranges(section.name, {}, target, &section, 0, section_limit(section), compiled, other, 0,
                                                 section_limit(*other), false));
         }
         for (std::size_t index = 0; index < compiled.sections.size(); ++index) {
@@ -669,7 +743,7 @@ Result<ObjDiff> diff_psyq_objects(const PsyqObject& target, const PsyqObject& co
                 continue;
             }
             diff.sections.push_back(
-                diff_ranges(section.name, {}, nullptr, 0, 0, &section, 0, section_limit(section), true));
+                diff_ranges(section.name, {}, target, nullptr, 0, 0, compiled, &section, 0, section_limit(section), true));
         }
         if (!options.section.empty() && diff.sections.empty()) {
             return Error{fmt::format("section '{}' is missing from {} and {}", options.section, target_name, compiled_name)};

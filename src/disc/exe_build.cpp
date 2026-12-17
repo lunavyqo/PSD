@@ -14,8 +14,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <set>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 
 #ifdef _WIN32
@@ -542,6 +545,48 @@ Result<void> write_response_file(const std::filesystem::path& path, std::string_
     return {};
 }
 
+bool is_dosbox_x_path(const std::filesystem::path& dosbox) {
+    return lower_copy(path_to_utf8(dosbox.filename())).find("dosbox-x") != std::string::npos;
+}
+
+bool can_batch_dosbox(const std::filesystem::path& dosbox) {
+    const auto ext = lower_copy(path_to_utf8(dosbox.extension()));
+    return ext != ".cmd" && ext != ".bat" && ext != ".sh";
+}
+
+void write_dosbox_header(std::ostream& conf) {
+    conf << "[sdl]\r\nfullscreen=false\r\nautolock=false\r\noutput=surface\r\n\r\n"
+         << "[dosbox]\r\nstartup_verbosity=quiet\r\nfastbioslogo=true\r\n\r\n"
+         << "[cpu]\r\ncore=dynamic\r\ncycles=max\r\n\r\n"
+         << "[mixer]\r\nnosound=true\r\n\r\n"
+         << "[midi]\r\nmpu401=none\r\nmididevice=none\r\n\r\n"
+         << "[sblaster]\r\nsbtype=none\r\n\r\n"
+         << "[gus]\r\ngus=false\r\n\r\n"
+         << "[speaker]\r\npcspeaker=false\r\n\r\n"
+         << "[joystick]\r\njoysticktype=none\r\n\r\n"
+         << "[dos]\r\nver=7.1\r\nlfn=true\r\n\r\n";
+}
+
+std::string build_dosbox_command(const std::filesystem::path& dosbox, const std::filesystem::path& directory,
+                                 const std::string& conf_filename) {
+    const bool dosbox_x = is_dosbox_x_path(dosbox);
+    const std::string extra_flags = dosbox_x ? " -fastlaunch -nogui" : "";
+    std::string prefix;
+    if (dosbox_x) {
+#ifdef _WIN32
+        prefix = "set SDL_VIDEODRIVER=dummy&& set SDL_AUDIODRIVER=dummy&& ";
+#else
+        prefix = "SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ";
+#endif
+    }
+    return prefix + std::string("cd ") +
+#ifdef _WIN32
+           "/d " +
+#endif
+           command_quote(directory.string()) + " && " + command_quote(dosbox.string()) + " -noconfig -conf " +
+           command_quote(conf_filename) + extra_flags + " > " + command_quote("dosbox.log") + " 2>&1";
+}
+
 Result<void> run_dos_compile(const std::filesystem::path& dosbox, const std::filesystem::path& tools,
                              const std::filesystem::path& directory, const std::vector<std::filesystem::path>& mounts,
                              const std::vector<CompileStep>& steps) {
@@ -583,10 +628,8 @@ Result<void> run_dos_compile(const std::filesystem::path& dosbox, const std::fil
         if (!conf) {
             return Error{"could not write the DOS emulator config"};
         }
-        conf << "[sdl]\r\nfullscreen=false\r\nautolock=false\r\noutput=surface\r\n\r\n"
-             << "[dosbox]\r\nstartup_verbosity=quiet\r\n\r\n"
-             << "[dos]\r\nver=7.1\r\nlfn=true\r\n\r\n"
-             << "[autoexec]\r\n"
+        write_dosbox_header(conf);
+        conf << "[autoexec]\r\n"
              << "mount c \"" << directory.string() << "\"\r\n"
              << "mount p \"" << tools.string() << "\"\r\n";
         for (std::size_t index = 0; index < mounts.size(); ++index) {
@@ -598,12 +641,7 @@ Result<void> run_dos_compile(const std::filesystem::path& dosbox, const std::fil
         }
         conf << "c:\r\ncall psdrun.bat\r\nexit\r\n";
     }
-    const auto command = std::string("cd ") +
-#ifdef _WIN32
-                         "/d " +
-#endif
-                         command_quote(directory.string()) + " && " + command_quote(dosbox.string()) + " -noconfig -conf " +
-                         command_quote(conf_path.filename().string()) + " > " + command_quote("dosbox.log") + " 2>&1";
+    const auto command = build_dosbox_command(dosbox, directory, conf_path.filename().string());
     if (std::system(command.c_str()) != 0) {
         return Error{std::string("the DOS emulator failed") + log_tail(directory / "dosbox.log")};
     }
@@ -615,6 +653,169 @@ Result<void> run_dos_compile(const std::filesystem::path& dosbox, const std::fil
         return Error{detail};
     }
     return {};
+}
+
+struct DosBatchItem {
+    std::filesystem::path source;
+    std::filesystem::path output;
+    std::vector<CompileStep> steps;
+};
+
+std::string replace_all_token(std::string text, std::string_view from, std::string_view to) {
+    std::size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return text;
+}
+
+struct DosBatchResult {
+    std::vector<std::size_t> succeeded;
+    std::optional<Error> error;
+};
+
+DosBatchResult run_dos_compile_batch(const std::filesystem::path& dosbox, const std::filesystem::path& tools,
+                                     const std::vector<std::filesystem::path>& mounts, const std::vector<DosBatchItem>& items) {
+    DosBatchResult out;
+    std::error_code error;
+    if (dosbox.empty() || !std::filesystem::is_regular_file(dosbox, error)) {
+        out.error = Error{"dosbox was not found. Set dosbox in psd.json to the DOS emulator executable."};
+        return out;
+    }
+    auto work = make_work_dir("psd-ccb-");
+    if (!std::filesystem::is_directory(work.path, error)) {
+        out.error = Error{"could not create a directory for the compiler"};
+        return out;
+    }
+    const auto bat_path = work.path / "psdrun.bat";
+    const auto conf_path = work.path / "psdrun.conf";
+    const auto err_path = work.path / "psd.err";
+    {
+        std::ofstream bat(bat_path, std::ios::binary);
+        if (!bat) {
+            out.error = Error{"could not write the DOS batch file"};
+            return out;
+        }
+        bat << "@echo off\r\n";
+        bat << "set PATH=p:\\;%PATH%\r\n";
+        bat << "set GO32=2r1\r\n";
+        for (std::size_t item_idx = 0; item_idx < items.size(); ++item_idx) {
+            const auto& item = items[item_idx];
+            const auto stem = "s" + std::to_string(item_idx);
+            std::filesystem::copy_file(item.source, work.path / (stem + ".c"),
+                                       std::filesystem::copy_options::overwrite_existing, error);
+            if (error) {
+                out.error = Error{"could not stage " + path_to_utf8(item.source)};
+                return out;
+            }
+            for (std::size_t step_idx = 0; step_idx < item.steps.size(); ++step_idx) {
+                const auto log = "u" + std::to_string(item_idx) + "_" + std::to_string(step_idx) + ".log";
+                std::string arguments = item.steps[step_idx].arguments;
+                arguments = replace_all_token(std::move(arguments), "src.c", stem + ".c");
+                arguments = replace_all_token(std::move(arguments), "src.i", stem + ".i");
+                arguments = replace_all_token(std::move(arguments), "src.s", stem + ".s");
+                arguments = replace_all_token(std::move(arguments), "src.obj", stem + ".obj");
+                if (item.steps[step_idx].name == "preprocess") {
+                    const auto rsp_name = "c" + std::to_string(item_idx) + ".rsp";
+                    const auto wrote = write_response_file(work.path / rsp_name, arguments);
+                    if (!wrote) {
+                        out.error = wrote.error();
+                        return out;
+                    }
+                    arguments = "@" + rsp_name;
+                }
+                bat << "p:\\" << item.steps[step_idx].program.filename().string() << ' ' << arguments << " > " << log
+                    << "\r\n";
+                bat << "if errorlevel 1 goto f" << item_idx << "\r\n";
+            }
+        }
+        bat << "goto done\r\n";
+        for (std::size_t item_idx = 0; item_idx < items.size(); ++item_idx) {
+            bat << ":f" << item_idx << "\r\necho " << item_idx << "> psd.err\r\ngoto done\r\n";
+        }
+        bat << ":done\r\n";
+    }
+    {
+        std::ofstream conf(conf_path, std::ios::binary);
+        if (!conf) {
+            out.error = Error{"could not write the DOS emulator config"};
+            return out;
+        }
+        write_dosbox_header(conf);
+        conf << "[autoexec]\r\n"
+             << "mount c \"" << work.path.string() << "\"\r\n"
+             << "mount p \"" << tools.string() << "\"\r\n";
+        for (std::size_t index = 0; index < mounts.size(); ++index) {
+            const auto letter = dos_letter(index);
+            if (!letter) {
+                out.error = letter.error();
+                return out;
+            }
+            conf << "mount " << letter.value() << " \"" << mounts[index].string() << "\"\r\n";
+        }
+        conf << "c:\r\ncall psdrun.bat\r\nexit\r\n";
+    }
+    const auto command = build_dosbox_command(dosbox, work.path, conf_path.filename().string());
+    if (std::system(command.c_str()) != 0) {
+        out.error = Error{std::string("the DOS emulator failed") + log_tail(work.path / "dosbox.log")};
+        return out;
+    }
+
+    std::size_t stop_at = items.size();
+    std::optional<std::size_t> failed_idx;
+    if (std::filesystem::is_regular_file(err_path, error)) {
+        const auto err_text = read_text_file(err_path);
+        if (err_text) {
+            try {
+                failed_idx = static_cast<std::size_t>(std::stoul(err_text.value()));
+                if (failed_idx.value() < items.size()) {
+                    stop_at = failed_idx.value();
+                }
+            } catch (...) {
+                stop_at = 0;
+            }
+        } else {
+            stop_at = 0;
+        }
+    }
+
+    for (std::size_t item_idx = 0; item_idx < stop_at; ++item_idx) {
+        const auto stem = "s" + std::to_string(item_idx);
+        const auto produced = work.path / (stem + ".obj");
+        const auto asm_log = work.path / ("u" + std::to_string(item_idx) + "_2.log");
+        if (!std::filesystem::is_regular_file(produced, error)) {
+            out.error = Error{path_to_utf8(items[item_idx].source) + ": ASPSX did not write an object file" + log_tail(asm_log)};
+            return out;
+        }
+        const auto logged = read_binary_file(asm_log);
+        const auto text = logged.ok() ? std::string(logged.value().begin(), logged.value().end()) : std::string{};
+        if (!assembler_log_ok(text)) {
+            out.error = Error{path_to_utf8(items[item_idx].source) + ": ASPSX failed" + log_tail(asm_log)};
+            return out;
+        }
+        const auto object = read_binary_file(produced);
+        if (!object) {
+            out.error = object.error();
+            return out;
+        }
+        const auto written = write_binary_file(items[item_idx].output, object.value());
+        if (!written) {
+            out.error = written.error();
+            return out;
+        }
+        out.succeeded.push_back(item_idx);
+    }
+
+    if (std::filesystem::is_regular_file(err_path, error)) {
+        const std::size_t idx = (failed_idx && failed_idx.value() < items.size()) ? failed_idx.value() : 0U;
+        std::string detail = "PsyQ compile failed for " + path_to_utf8(items[idx].source);
+        for (std::size_t step_idx = 0; step_idx < items[idx].steps.size(); ++step_idx) {
+            detail += log_tail(work.path / ("u" + std::to_string(idx) + "_" + std::to_string(step_idx) + ".log"));
+        }
+        out.error = Error{detail};
+    }
+    return out;
 }
 
 enum class ScanState { Code, Line, Block, String, Char };
@@ -1090,13 +1291,16 @@ Result<std::string> canonical_optimize(std::string_view text) {
         return std::string{};
     }
     const auto lower = lower_copy(text);
+    if (lower == "o0" || lower == "-o0" || lower == "0" || lower == "none") {
+        return std::string("-O0");
+    }
     if (lower == "o1" || lower == "-o1" || lower == "1") {
         return std::string("-O1");
     }
     if (lower == "o2" || lower == "-o2" || lower == "2") {
         return std::string("-O2");
     }
-    return Error{"optimize must be O1 or O2"};
+    return Error{"optimize must be O0, O1, or O2"};
 }
 
 Result<std::string> canonical_small_data(std::string_view text) {
@@ -1752,7 +1956,8 @@ CacheAction judge_cache(const CacheRecord* saved, const CacheObservation& now) {
     return CacheAction::Rebuild;
 }
 
-Result<CacheObservation> observe_compile_cache(const CompileCacheQuery& query) {
+Result<CacheObservation> observe_compile_cache_memo(const CompileCacheQuery& query,
+                                                    std::unordered_map<std::string, CacheDep>* dep_memo) {
     const auto bytes = read_binary_file(query.source);
     if (!bytes) {
         return bytes.error();
@@ -1778,19 +1983,39 @@ Result<CacheObservation> observe_compile_cache(const CompileCacheQuery& query) {
         return collected.error();
     }
     for (const auto& dep : deps) {
+        const auto dep_key = path_to_utf8(dep);
+        if (dep_memo != nullptr) {
+            const auto found = dep_memo->find(dep_key);
+            if (found != dep_memo->end()) {
+                observation.record.deps.push_back(found->second);
+                continue;
+            }
+        }
         auto observed = observe_dep(dep);
         if (!observed) {
             return observed.error();
+        }
+        if (dep_memo != nullptr) {
+            dep_memo->emplace(dep_key, observed.value());
         }
         observation.record.deps.push_back(std::move(observed.value()));
     }
     return observation;
 }
 
-Result<std::vector<CacheRecord>> load_build_cache(const std::filesystem::path& path) {
+Result<CacheObservation> observe_compile_cache(const CompileCacheQuery& query) {
+    return observe_compile_cache_memo(query, nullptr);
+}
+
+struct BuildCacheState {
+    std::vector<CacheRecord> sources;
+    std::map<std::string, std::string> links;
+};
+
+Result<BuildCacheState> load_build_cache_state(const std::filesystem::path& path) {
     std::error_code error;
     if (!std::filesystem::is_regular_file(path, error)) {
-        return std::vector<CacheRecord>{};
+        return BuildCacheState{};
     }
     auto text = read_text_file(path);
     if (!text) {
@@ -1805,7 +2030,7 @@ Result<std::vector<CacheRecord>> load_build_cache(const std::filesystem::path& p
     if (!json.is_object() || !json.contains("sources") || !json.at("sources").is_object()) {
         return Error{path_to_utf8(path) + " is not a build cache"};
     }
-    std::vector<CacheRecord> records;
+    BuildCacheState state;
     for (auto it = json.at("sources").begin(); it != json.at("sources").end(); ++it) {
         if (!it.value().is_object()) {
             return Error{path_to_utf8(path) + " is not a build cache"};
@@ -1844,16 +2069,23 @@ Result<std::vector<CacheRecord>> load_build_cache(const std::filesystem::path& p
                 record.deps.push_back(std::move(dep));
             }
         }
-        records.push_back(std::move(record));
+        state.sources.push_back(std::move(record));
     }
-    return records;
+    if (json.contains("links") && json.at("links").is_object()) {
+        for (auto it = json.at("links").begin(); it != json.at("links").end(); ++it) {
+            if (it.value().is_string()) {
+                state.links[it.key()] = it.value().get<std::string>();
+            }
+        }
+    }
+    return state;
 }
 
-Result<void> save_build_cache(const std::filesystem::path& path, const std::vector<CacheRecord>& records) {
+Result<void> save_build_cache_state(const std::filesystem::path& path, const BuildCacheState& state) {
     Json json;
     json["version"] = 1;
     json["sources"] = Json::object();
-    for (const auto& record : records) {
+    for (const auto& record : state.sources) {
         Json item;
         item["source"] = record.source;
         item["compiler"] = record.compiler;
@@ -1871,8 +2103,111 @@ Result<void> save_build_cache(const std::filesystem::path& path, const std::vect
         }
         json["sources"][record.source] = std::move(item);
     }
+    if (!state.links.empty()) {
+        json["links"] = Json::object();
+        for (const auto& [name, hash] : state.links) {
+            json["links"][name] = hash;
+        }
+    }
     const auto text = json.dump(2);
     return write_binary_file(path, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+}
+
+Result<std::vector<CacheRecord>> load_build_cache(const std::filesystem::path& path) {
+    auto state = load_build_cache_state(path);
+    if (!state) {
+        return state.error();
+    }
+    return std::move(state.value().sources);
+}
+
+Result<void> save_build_cache(const std::filesystem::path& path, const std::vector<CacheRecord>& records) {
+    BuildCacheState state;
+    state.sources = records;
+    return save_build_cache_state(path, state);
+}
+
+Result<std::string> compute_module_link_signature(const std::filesystem::path& delink_dir, const BuildModule& module,
+                                                  bool raw, const std::vector<LinkOverride>& overrides) {
+    const auto script_path = delink_dir / (module.spec.name + ".lnk");
+    const auto script_bytes = read_binary_file(script_path);
+    if (!script_bytes) {
+        return script_bytes.error();
+    }
+    const auto ref_bytes = read_binary_file(module.spec.binary);
+    if (!ref_bytes) {
+        return ref_bytes.error();
+    }
+    std::string digest_input;
+    digest_input += "lnk:";
+    digest_input += sha256_bytes(script_bytes.value());
+    digest_input += "\nref:";
+    digest_input += sha256_bytes(ref_bytes.value());
+    digest_input += fmt::format("\nraw:{}\nhas_base:{}\nbase:{:08x}\n", raw ? 1 : 0, module.spec.base.has_value() ? 1 : 0,
+                                module.spec.base.value_or(0U));
+
+    const std::string script_text(script_bytes.value().begin(), script_bytes.value().end());
+    std::size_t cursor = 0;
+    while (cursor < script_text.size()) {
+        auto end = script_text.find('\n', cursor);
+        if (end == std::string::npos) {
+            end = script_text.size();
+        }
+        std::string_view line(script_text.data() + cursor, end - cursor);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1U);
+        }
+        std::size_t first = 0;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) {
+            ++first;
+        }
+        std::size_t word_end = first;
+        while (word_end < line.size() && line[word_end] != ' ' && line[word_end] != '\t') {
+            ++word_end;
+        }
+        if (lower_copy(line.substr(first, word_end - first)) == "include") {
+            std::size_t arg_start = word_end;
+            while (arg_start < line.size() && (line[arg_start] == ' ' || line[arg_start] == '\t')) {
+                ++arg_start;
+            }
+            std::size_t arg_end = arg_start;
+            while (arg_end < line.size() && line[arg_end] != ' ' && line[arg_end] != '\t') {
+                ++arg_end;
+            }
+            if (arg_end > arg_start) {
+                auto inc = line.substr(arg_start, arg_end - arg_start);
+                if (inc.size() >= 2U && inc.front() == '"' && inc.back() == '"') {
+                    inc = inc.substr(1U, inc.size() - 2U);
+                }
+                const auto obj_path = delink_dir / path_from_utf8(inc);
+                const auto obj_bytes = read_binary_file(obj_path);
+                if (!obj_bytes) {
+                    return obj_bytes.error();
+                }
+                digest_input += "inc:";
+                digest_input.append(inc.data(), inc.size());
+                digest_input += ':';
+                digest_input += sha256_bytes(obj_bytes.value());
+                digest_input.push_back('\n');
+            }
+        }
+        cursor = end < script_text.size() ? end + 1U : script_text.size();
+    }
+
+    for (const auto& ov : overrides) {
+        const auto obj_bytes = read_binary_file(path_from_utf8(ov.object));
+        if (!obj_bytes) {
+            return obj_bytes.error();
+        }
+        digest_input += "ovr:";
+        digest_input += ov.name;
+        digest_input += ':';
+        digest_input += sha256_bytes(obj_bytes.value());
+        digest_input.push_back('\n');
+    }
+
+    return sha256_bytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(digest_input.data()),
+                                                      digest_input.size()));
 }
 
 Result<BuildReport> build_modules(const BuildRequest& request) {
@@ -1884,17 +2219,45 @@ Result<BuildReport> build_modules(const BuildRequest& request) {
     if (output.empty()) {
         return Error{"build needs an output directory"};
     }
+    std::set<std::string> selected_modules;
+    if (!request.modules.empty()) {
+        for (const auto& requested : request.modules) {
+            std::string matched_name;
+            for (const auto& module : request.manifest.modules) {
+                if (module.spec.name == requested) {
+                    matched_name = module.spec.name;
+                    break;
+                }
+            }
+            if (matched_name.empty()) {
+                const auto req_lower = lower_copy(requested);
+                for (const auto& module : request.manifest.modules) {
+                    if (lower_copy(module.spec.name) == req_lower) {
+                        matched_name = module.spec.name;
+                        break;
+                    }
+                }
+            }
+            if (matched_name.empty()) {
+                return Error{"unknown module '" + requested + "'"};
+            }
+            selected_modules.insert(std::move(matched_name));
+        }
+    }
+
     std::error_code error;
     std::filesystem::create_directories(output, error);
     if (error) {
         return Error{"could not create " + path_to_utf8(output)};
     }
     const auto cache_path = output / "cache.json";
-    auto cache = load_build_cache(cache_path);
+    auto cache = load_build_cache_state(cache_path);
     if (!cache) {
         return cache.error();
     }
-    auto records = std::move(cache.value());
+    auto cache_state = std::move(cache.value());
+    auto& records = cache_state.sources;
+
     DelinkOptions delink_options;
     delink_options.output = output / "delink";
     for (const auto& module : request.manifest.modules) {
@@ -1911,9 +2274,28 @@ Result<BuildReport> build_modules(const BuildRequest& request) {
         bool raw = false;
         std::vector<LinkOverride> overrides;
         BuiltModule built;
+        std::string link_signature;
+        bool link_cached = false;
     };
+    struct PendingCompile {
+        std::size_t module_index = 0;
+        std::string profile;
+        CompileInput input;
+        CacheRecord record;
+        ResolvedCompiler compiler;
+        CompilePlan plan;
+        std::vector<CompileStep> resolved_steps;
+        std::filesystem::path tools_dir;
+    };
+
     std::vector<PreparedModule> prepared;
+    std::vector<PendingCompile> pending;
+    std::unordered_map<std::string, CacheDep> dep_memo;
+
     for (const auto& module : request.manifest.modules) {
+        if (!selected_modules.empty() && selected_modules.find(module.spec.name) == selected_modules.end()) {
+            continue;
+        }
         const auto binary = read_binary_file(module.spec.binary);
         if (!binary) {
             return binary.error();
@@ -1927,6 +2309,8 @@ Result<BuildReport> build_modules(const BuildRequest& request) {
         const auto module_optimize = inherit_string(module.optimize, request.manifest.optimize, {});
         const auto module_small = inherit_string(module.small_data, request.manifest.small_data, {});
         const auto module_compiler = inherit_string(module.compiler, request.manifest.compiler, {});
+        const auto module_index = prepared.size();
+
         for (const auto& source : module.sources) {
             CompileInput input;
             input.source = source.file;
@@ -1954,27 +2338,50 @@ Result<BuildReport> build_modules(const BuildRequest& request) {
             query.compiler = profile.empty() ? resolved.value().name : profile;
             query.flags = compile_cache_flags(input);
             query.output = input.output;
-            auto observation = observe_compile_cache(query);
+            auto observation = observe_compile_cache_memo(query, &dep_memo);
             if (!observation) {
                 return observation.error();
             }
             const auto* saved = find_cache(records, observation.value().record.source);
             const auto action = judge_cache(saved, observation.value());
             if (action == CacheAction::Rebuild) {
-                const auto compiled = compile_c_source(config.value(), profile, input);
-                if (!compiled) {
-                    const auto saved_cache = save_build_cache(cache_path, records);
-                    if (!saved_cache) {
-                        return saved_cache.error();
-                    }
-                    return compiled.error();
+                auto plan = plan_compile(resolved.value(), input);
+                if (!plan) {
+                    return plan.error();
                 }
-                observation.value().output_exists = true;
-                ++item.built.compiled;
+                const auto preprocessor = find_tool(resolved.value().root, resolved.value().preprocessor);
+                if (!preprocessor) {
+                    return preprocessor.error();
+                }
+                const auto cc1 = find_tool(resolved.value().root, resolved.value().compiler);
+                if (!cc1) {
+                    return cc1.error();
+                }
+                const auto assembler = find_tool(resolved.value().root, resolved.value().assembler);
+                if (!assembler) {
+                    return assembler.error();
+                }
+                if (preprocessor.value().parent_path() != cc1.value().parent_path() ||
+                    preprocessor.value().parent_path() != assembler.value().parent_path()) {
+                    return Error{"CPPPSX.EXE, CC1PSX.EXE, and ASPSX.EXE must be in the same directory"};
+                }
+                PendingCompile job;
+                job.module_index = module_index;
+                job.profile = profile;
+                job.input = input;
+                job.record = std::move(observation.value().record);
+                job.compiler = resolved.value();
+                job.plan = std::move(plan.value());
+                job.resolved_steps = job.plan.steps;
+                job.resolved_steps[0].program = preprocessor.value();
+                job.resolved_steps[1].program = cc1.value();
+                job.resolved_steps[2].program = assembler.value();
+                job.tools_dir = preprocessor.value().parent_path();
+                pending.push_back(std::move(job));
             } else {
                 ++item.built.cached;
+                store_cache(records, observation.value().record);
             }
-            store_cache(records, observation.value().record);
             LinkOverride override;
             override.name = source.delink;
             override.object = path_to_utf8(input.output);
@@ -1987,46 +2394,216 @@ Result<BuildReport> build_modules(const BuildRequest& request) {
         }
         prepared.push_back(std::move(item));
     }
-    const auto saved_cache = save_build_cache(cache_path, records);
-    if (!saved_cache) {
-        return saved_cache.error();
+
+    const auto default_workers = std::min<int>(4, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
+    const int worker_count = request.jobs > 0 ? request.jobs : default_workers;
+
+    if (!pending.empty()) {
+        struct CompileTask {
+            bool dos_batch = false;
+            std::filesystem::path dosbox;
+            std::filesystem::path tools_dir;
+            std::vector<std::filesystem::path> mounts;
+            std::vector<std::size_t> pending_indices;
+        };
+
+        std::vector<CompileTask> tasks;
+        std::map<std::string, std::vector<std::size_t>> dos_groups;
+        constexpr std::size_t kMaxDosBatch = 16U;
+
+        for (std::size_t idx = 0; idx < pending.size(); ++idx) {
+            const auto& job = pending[idx];
+            if (job.plan.host == CompilerHost::Dos && can_batch_dosbox(job.compiler.dosbox)) {
+                std::string key = path_to_utf8(job.compiler.dosbox) + "|" + path_to_utf8(job.tools_dir);
+                for (const auto& mount : job.plan.mounts) {
+                    key.push_back('|');
+                    key += path_to_utf8(mount);
+                }
+                dos_groups[key].push_back(idx);
+            } else {
+                CompileTask task;
+                task.dos_batch = false;
+                task.pending_indices.push_back(idx);
+                tasks.push_back(std::move(task));
+            }
+        }
+        for (const auto& [key, group] : dos_groups) {
+            (void)key;
+            // Split large groups across workers while keeping each DOSBox batch <= kMaxDosBatch.
+            const std::size_t target_chunk =
+                std::min<std::size_t>(kMaxDosBatch, std::max<std::size_t>(1U, (group.size() + static_cast<std::size_t>(worker_count) - 1U) /
+                                                                                  static_cast<std::size_t>(worker_count)));
+            for (std::size_t start = 0; start < group.size(); start += target_chunk) {
+                const auto stop = std::min(group.size(), start + target_chunk);
+                CompileTask task;
+                const auto& first = pending[group[start]];
+                task.dos_batch = (stop - start) > 1U;
+                task.dosbox = first.compiler.dosbox;
+                task.tools_dir = first.tools_dir;
+                task.mounts = first.plan.mounts;
+                for (std::size_t pos = start; pos < stop; ++pos) {
+                    task.pending_indices.push_back(group[pos]);
+                }
+                tasks.push_back(std::move(task));
+            }
+        }
+
+        auto run_task = [&](const CompileTask& task) -> DosBatchResult {
+            if (!task.dos_batch) {
+                DosBatchResult res;
+                const auto idx = task.pending_indices.front();
+                const auto compiled = compile_c_source(config.value(), pending[idx].profile, pending[idx].input);
+                if (!compiled) {
+                    res.error = compiled.error();
+                } else {
+                    res.succeeded.push_back(0U);
+                }
+                return res;
+            }
+            std::vector<DosBatchItem> items;
+            items.reserve(task.pending_indices.size());
+            for (const auto idx : task.pending_indices) {
+                DosBatchItem item;
+                item.source = pending[idx].input.source;
+                item.output = pending[idx].input.output;
+                item.steps = pending[idx].resolved_steps;
+                items.push_back(std::move(item));
+            }
+            return run_dos_compile_batch(task.dosbox, task.tools_dir, task.mounts, items);
+        };
+
+        std::vector<DosBatchResult> task_results(tasks.size());
+        const int compile_workers = std::min<int>(worker_count, static_cast<int>(tasks.size()));
+        if (compile_workers <= 1) {
+            for (std::size_t t = 0; t < tasks.size(); ++t) {
+                task_results[t] = run_task(tasks[t]);
+                if (task_results[t].error) {
+                    break;
+                }
+            }
+        } else {
+            std::atomic<std::size_t> next_task{0};
+            std::atomic<bool> failed{false};
+            std::vector<std::thread> threads;
+            threads.reserve(static_cast<std::size_t>(compile_workers));
+            for (int w = 0; w < compile_workers; ++w) {
+                threads.emplace_back([&]() {
+                    while (!failed.load()) {
+                        const auto t = next_task.fetch_add(1U);
+                        if (t >= tasks.size()) {
+                            break;
+                        }
+                        task_results[t] = run_task(tasks[t]);
+                        if (task_results[t].error) {
+                            failed.store(true);
+                        }
+                    }
+                });
+            }
+            for (auto& thread : threads) {
+                thread.join();
+            }
+        }
+
+        std::optional<Error> first_error;
+        for (std::size_t t = 0; t < tasks.size(); ++t) {
+            for (const auto local_idx : task_results[t].succeeded) {
+                const auto pending_idx = tasks[t].pending_indices[local_idx];
+                store_cache(records, pending[pending_idx].record);
+                ++prepared[pending[pending_idx].module_index].built.compiled;
+            }
+            if (!first_error && task_results[t].error) {
+                first_error = task_results[t].error;
+            }
+        }
+        if (first_error) {
+            const auto saved_cache = save_build_cache_state(cache_path, cache_state);
+            if (!saved_cache) {
+                return saved_cache.error();
+            }
+            return first_error.value();
+        }
     }
 
-    ExeLinkRequest link;
-    link.prepared = delink_options.output;
-    if (prepared.size() == 1U) {
-        link.output = prepared.front().output;
-    } else {
-        link.output = output;
+    std::vector<std::size_t> link_needed;
+    for (std::size_t idx = 0; idx < prepared.size(); ++idx) {
+        auto& item = prepared[idx];
+        auto sig = compute_module_link_signature(delink_options.output, item.module, item.raw, item.overrides);
+        if (!sig) {
+            return sig.error();
+        }
+        item.link_signature = std::move(sig.value());
+        const auto saved_link = cache_state.links.find(item.module.spec.name);
+        if (saved_link != cache_state.links.end() && saved_link->second == item.link_signature &&
+            std::filesystem::is_regular_file(item.output, error)) {
+            ExeLinkResult existing;
+            existing.name = item.module.spec.name;
+            existing.output = item.output;
+            existing.raw = item.raw;
+            auto compared = compare_built(existing, item.module.spec);
+            if (compared && compared.value().match) {
+                item.link_cached = true;
+                item.built.verified = true;
+                item.built.match = true;
+                item.built.compare = compared.value();
+                continue;
+            }
+        }
+        link_needed.push_back(idx);
     }
-    for (const auto& item : prepared) {
-        link.modules.push_back(item.module.spec);
-        link.overrides.insert(link.overrides.end(), item.overrides.begin(), item.overrides.end());
-    }
-    auto linked = link_exe_modules(link);
-    if (!linked) {
-        return linked.error();
+
+    std::vector<ExeLinkResult> linked_results;
+    if (!link_needed.empty()) {
+        ExeLinkRequest link;
+        link.prepared = delink_options.output;
+        link.jobs = worker_count;
+        if (link_needed.size() == 1U) {
+            link.output = prepared[link_needed.front()].output;
+        } else {
+            link.output = output;
+        }
+        for (const auto idx : link_needed) {
+            const auto& item = prepared[idx];
+            link.modules.push_back(item.module.spec);
+            link.overrides.insert(link.overrides.end(), item.overrides.begin(), item.overrides.end());
+        }
+        auto linked = link_exe_modules(link);
+        if (!linked) {
+            const auto saved_cache = save_build_cache_state(cache_path, cache_state);
+            if (!saved_cache) {
+                return saved_cache.error();
+            }
+            return linked.error();
+        }
+        linked_results = std::move(linked.value());
     }
 
     BuildReport report;
     for (auto& item : prepared) {
-        const ExeLinkResult* result = nullptr;
-        for (const auto& candidate : linked.value()) {
-            if (candidate.name == item.module.spec.name) {
-                result = &candidate;
+        if (!item.link_cached) {
+            const ExeLinkResult* result = nullptr;
+            for (const auto& candidate : linked_results) {
+                if (candidate.name == item.module.spec.name) {
+                    result = &candidate;
+                }
+            }
+            if (result == nullptr) {
+                return Error{"internal build error: link did not write " + item.module.spec.name};
+            }
+            auto compared = compare_built(*result, item.module.spec);
+            if (!compared) {
+                return compared.error();
+            }
+            item.built.verified = true;
+            item.built.match = compared.value().match;
+            item.built.compare = compared.value();
+            item.built.output = result->output;
+            if (item.built.match) {
+                cache_state.links[item.module.spec.name] = item.link_signature;
+            } else {
+                cache_state.links.erase(item.module.spec.name);
             }
         }
-        if (result == nullptr) {
-            return Error{"internal build error: link did not write " + item.module.spec.name};
-        }
-        auto compared = compare_built(*result, item.module.spec);
-        if (!compared) {
-            return compared.error();
-        }
-        item.built.verified = true;
-        item.built.match = compared.value().match;
-        item.built.compare = compared.value();
-        item.built.output = result->output;
         if (!item.built.match) {
             for (const auto& unit : item.built.units) {
                 item.built.suggestions.push_back(diff_suggestion(unit.delinked, unit.compiled));
@@ -2051,6 +2628,11 @@ Result<BuildReport> build_modules(const BuildRequest& request) {
             }
         }
         report.modules.push_back(std::move(item.built));
+    }
+
+    const auto saved_cache = save_build_cache_state(cache_path, cache_state);
+    if (!saved_cache) {
+        return saved_cache.error();
     }
     return report;
 }

@@ -55,6 +55,7 @@ struct ExeLinkRequest {
     std::filesystem::path prepared;
     bool force_raw = false;
     std::optional<std::uint32_t> raw_base;
+    int jobs = 0;
 };
 
 struct ExeLinkResult {

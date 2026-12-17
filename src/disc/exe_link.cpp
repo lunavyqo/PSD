@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstring>
 #include <optional>
+#include <thread>
 #include <utility>
 
 #ifdef _WIN32
@@ -701,23 +702,38 @@ Result<std::vector<ExeLinkResult>> link_exe_modules(const ExeLinkRequest& reques
         job.output = request.output;
         jobs.push_back(std::move(job));
     } else {
+        const bool single = request.modules.size() == 1U;
+        const auto default_workers = std::min<int>(4, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
+        const int worker_count =
+            std::min<int>(static_cast<int>(request.modules.size()), request.jobs > 0 ? request.jobs : default_workers);
+        const bool isolate_jobs = !single && worker_count > 1;
         if (request.prepared.empty()) {
             DelinkOptions options;
-            options.output = work.path;
+            options.output = isolate_jobs ? (work.path / "delink") : work.path;
             options.modules = request.modules;
             const auto report = delink(options);
             if (!report) {
                 return report.error();
             }
+            if (isolate_jobs) {
+                for (std::size_t index = 0; index < request.modules.size(); ++index) {
+                    const auto job_dir = work.path / ("mod_" + std::to_string(index));
+                    const auto imported = import_script(options.output / (request.modules[index].name + ".lnk"), job_dir);
+                    if (!imported) {
+                        return imported.error();
+                    }
+                }
+            }
         } else {
-            for (const auto& spec : request.modules) {
-                const auto imported = import_script(request.prepared / (spec.name + ".lnk"), work.path);
+            for (std::size_t index = 0; index < request.modules.size(); ++index) {
+                const auto& spec = request.modules[index];
+                const auto target_dir = isolate_jobs ? (work.path / ("mod_" + std::to_string(index))) : work.path;
+                const auto imported = import_script(request.prepared / (spec.name + ".lnk"), target_dir);
                 if (!imported) {
                     return imported.error();
                 }
             }
         }
-        const bool single = request.modules.size() == 1U;
         if (!single) {
             std::error_code error;
             if (std::filesystem::is_regular_file(request.output, error)) {
@@ -728,14 +744,16 @@ Result<std::vector<ExeLinkResult>> link_exe_modules(const ExeLinkRequest& reques
                 return Error{"could not create " + path_to_utf8(request.output)};
             }
         }
-        for (const auto& spec : request.modules) {
+        for (std::size_t index = 0; index < request.modules.size(); ++index) {
+            const auto& spec = request.modules[index];
             const auto binary = read_binary_file(spec.binary);
             if (!binary) {
                 return binary.error();
             }
             Job job;
             job.name = spec.name;
-            job.script = work.path / (spec.name + ".lnk");
+            const auto job_dir = isolate_jobs ? (work.path / ("mod_" + std::to_string(index))) : work.path;
+            job.script = job_dir / (spec.name + ".lnk");
             job.reference = spec.binary;
             job.raw = request.force_raw || !is_psx_exe(binary.value());
             if (job.raw) {
@@ -783,8 +801,7 @@ Result<std::vector<ExeLinkResult>> link_exe_modules(const ExeLinkRequest& reques
         }
     }
 
-    std::vector<ExeLinkResult> results;
-    for (const auto& job : jobs) {
+    auto run_one = [&](const Job& job) -> Result<ExeLinkResult> {
         auto linked = link_psyq_script(job.script);
         if (!linked) {
             return Error{job.name + ": " + linked.message()};
@@ -856,7 +873,49 @@ Result<std::vector<ExeLinkResult>> link_exe_modules(const ExeLinkRequest& reques
             result.verified = true;
             result.compare = compare_load_binary(packed, expected.value(), address_base, header_bytes);
         }
-        results.push_back(std::move(result));
+        return result;
+    };
+
+    const auto default_workers = std::min<int>(4, std::max<int>(1, static_cast<int>(std::thread::hardware_concurrency())));
+    const int worker_count =
+        std::min<int>(static_cast<int>(jobs.size()), request.jobs > 0 ? request.jobs : default_workers);
+
+    std::vector<ExeLinkResult> results;
+    results.reserve(jobs.size());
+    if (worker_count <= 1 || jobs.size() <= 1U) {
+        for (const auto& job : jobs) {
+            auto result = run_one(job);
+            if (!result) {
+                return result.error();
+            }
+            results.push_back(std::move(result.value()));
+        }
+        return results;
+    }
+
+    std::vector<std::optional<Result<ExeLinkResult>>> per_job(jobs.size());
+    std::atomic<std::size_t> next_index{0};
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(worker_count));
+    for (int worker = 0; worker < worker_count; ++worker) {
+        workers.emplace_back([&]() {
+            while (true) {
+                const auto index = next_index.fetch_add(1U);
+                if (index >= jobs.size()) {
+                    break;
+                }
+                per_job[index] = run_one(jobs[index]);
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    for (std::size_t index = 0; index < jobs.size(); ++index) {
+        if (!per_job[index] || !per_job[index].value()) {
+            return per_job[index] ? per_job[index].value().error() : Error{"internal link worker error"};
+        }
+        results.push_back(std::move(per_job[index].value().value()));
     }
     return results;
 }

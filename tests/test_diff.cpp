@@ -528,3 +528,63 @@ TEST_CASE("exe diff command exits 0, 1, and 2") {
     CHECK(help.output.find("--symbol") != std::string::npos);
     CHECK(help.output.find("--json") != std::string::npos);
 }
+
+TEST_CASE("exe diff normalizes same-object section and symbol relocations") {
+    psd::PsyqObject target;
+    psd::PsyqSection target_text;
+    target_text.id = 2;
+    target_text.name = ".text";
+    // jal 0x00000000 (placeholder), nop, jr $ra, nop
+    const std::vector<std::uint32_t> target_words = {0x0C000000U, 0x00000000U, 0x03E00008U, 0x00000000U};
+    for (const auto w : target_words) {
+        const auto pos = target_text.bytes.size();
+        target_text.bytes.resize(pos + 4U);
+        store_u32(target_text.bytes, pos, w);
+    }
+    psd::PsyqRelocation t_reloc;
+    t_reloc.offset = 0;
+    t_reloc.type = 0x4A;
+    t_reloc.kind = psd::PsyqRelocKind::Jump;
+    t_reloc.symbol = "helper";
+    t_reloc.addend = 0;
+    target_text.relocs.push_back(t_reloc);
+    target.sections.push_back(target_text);
+    target.symbols.push_back(psd::PsyqSymbol{"caller", 1, 0, 2, true, false});
+    target.symbols.push_back(psd::PsyqSymbol{"helper", 2, 8, 2, true, false});
+
+    psd::PsyqObject compiled;
+    psd::PsyqSection compiled_text;
+    compiled_text.id = 2;
+    compiled_text.name = ".text";
+    // ASPSX may emit non-zero word bits (e.g., 0x0C000002) with .text + 0x8
+    const std::vector<std::uint32_t> compiled_words = {0x0C000002U, 0x00000000U, 0x03E00008U, 0x00000000U};
+    for (const auto w : compiled_words) {
+        const auto pos = compiled_text.bytes.size();
+        compiled_text.bytes.resize(pos + 4U);
+        store_u32(compiled_text.bytes, pos, w);
+    }
+    psd::PsyqRelocation c_reloc;
+    c_reloc.offset = 0;
+    c_reloc.type = 0x4A;
+    c_reloc.kind = psd::PsyqRelocKind::Jump;
+    c_reloc.symbol = ".text";
+    c_reloc.addend = 8;
+    compiled_text.relocs.push_back(c_reloc);
+    compiled.sections.push_back(compiled_text);
+    compiled.symbols.push_back(psd::PsyqSymbol{"caller", 1, 0, 2, true, false});
+    compiled.symbols.push_back(psd::PsyqSymbol{"helper", 2, 8, 2, true, false});
+
+    const auto full = psd::test::must(psd::diff_psyq_objects(target, compiled, {}));
+    CHECK(full.match);
+    CHECK(full.matched == full.total);
+
+    psd::ObjDiffOptions sym_opts;
+    sym_opts.symbol = "caller";
+    const auto by_sym = psd::test::must(psd::diff_psyq_objects(target, compiled, sym_opts));
+    CHECK(by_sym.match);
+
+    // Mismatched section target offset must still report a reloc diff
+    compiled.sections[0].relocs[0].addend = 12;
+    const auto mismatch = psd::test::must(psd::diff_psyq_objects(target, compiled, {}));
+    CHECK(!mismatch.match);
+}

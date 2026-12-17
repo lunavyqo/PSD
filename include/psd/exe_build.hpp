@@ -155,6 +155,8 @@ struct BuildRequest {
     std::filesystem::path config;
     std::filesystem::path output;
     bool show_diff = false;
+    std::vector<std::string> modules;
+    int jobs = 0;
 };
 
 [[nodiscard]] Result<std::string> canonical_optimize(std::string_view text);
