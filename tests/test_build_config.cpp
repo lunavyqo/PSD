@@ -400,4 +400,34 @@ TEST_CASE("compile and build commands validate arguments before running tools") 
                                                   L"-O2", L"-G8", L"--config", (dir / "empty.json").wstring()});
     CHECK(missing_tool.code == 1);
     CHECK(missing_tool.output.find("CPPPSX") != std::string::npos);
+
+    CHECK(psd::test::must(psd::canonical_optimize("O0")) == "-O0");
+    CHECK(psd::test::must(psd::canonical_optimize("-O0")) == "-O0");
+    CHECK(psd::test::must(psd::canonical_optimize("0")) == "-O0");
+    CHECK(psd::test::must(psd::canonical_optimize("none")) == "-O0");
+
+    psd::ResolvedCompiler comp;
+    comp.host = psd::CompilerHost::Dos;
+    comp.preprocessor = "CPPPSX.EXE";
+    comp.compiler = "CC1PSX.EXE";
+    comp.assembler = "ASPSX.EXE";
+    psd::CompileInput o0_input;
+    o0_input.source = dir / "main.c";
+    o0_input.output = dir / "main.obj";
+    o0_input.optimize = "-O0";
+    o0_input.small_data = "-G8";
+    const auto o0_plan = psd::test::must(psd::plan_compile(comp, o0_input));
+    CHECK(o0_plan.steps[0].arguments.find("-D__OPTIMIZE__") == std::string::npos);
+    CHECK(o0_plan.steps[1].arguments.find("-O0") != std::string::npos);
+    CHECK(o0_plan.steps[1].arguments.find("-G8") != std::string::npos);
+
+    const auto o0_cli = psd::test::run_psd({L"exe", L"compile", (dir / "main.c").wstring(), L"-o", (dir / "main.obj").wstring(),
+                                            L"-O0", L"-G8", L"--config", (dir / "empty.json").wstring()});
+    CHECK(o0_cli.code == 1);
+    CHECK(o0_cli.output.find("CPPPSX") != std::string::npos);
+
+    const auto build_help = psd::test::run_psd({L"exe", L"build", L"--help"});
+    CHECK(build_help.code == 0);
+    CHECK(build_help.output.find("--module") != std::string::npos);
+    CHECK(build_help.output.find("--jobs") != std::string::npos);
 }

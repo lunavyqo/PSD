@@ -3,6 +3,7 @@
 #include "psd/exe_build.hpp"
 #include "psd/exe_diff.hpp"
 #include "psd/exe_link.hpp"
+#include "psd/exe_tools.hpp"
 #include "psd/extractor.hpp"
 #include "psd/psx_check.hpp"
 #include "psd/psx_disasm.hpp"
@@ -11,7 +12,7 @@
 #include "psd/verifier.hpp"
 
 #include <CLI/CLI.hpp>
-#include <fmt/core.h>
+#include <fmt/format.h>
 
 #include <cstdint>
 #include <exception>
@@ -422,8 +423,10 @@ int main(int argc, char** argv) {
     link_cmd->add_option("--symbols", symbols_path, "symbols.txt for one executable");
     link_cmd->add_option("--relocs", relocs_path, "relocs.txt for one executable");
     link_cmd->add_option("--name", module_name, "Module name for one executable");
+    int link_jobs = 0;
     link_cmd->add_option("--base", base_text, "Load address for a raw image or a raw script link");
     link_cmd->add_option("--gp", gp_text, "gp value for a raw image");
+    link_cmd->add_option("-j,--jobs", link_jobs, "Parallel link workers (0 = auto)");
     link_cmd->add_option("executable", delink_exe, "PS-X EXE, or a raw image with --base");
 
     std::vector<std::string> compile_includes;
@@ -433,6 +436,7 @@ int main(int argc, char** argv) {
     std::string compile_profile;
     std::string compile_config;
     std::string compile_source;
+    bool compile_o0 = false;
     bool compile_o1 = false;
     bool compile_o2 = false;
     bool compile_g0 = false;
@@ -443,23 +447,88 @@ int main(int argc, char** argv) {
     compile_cmd->add_option("-o,--output", output, "Output PsyQ .obj")->required();
     compile_cmd->add_option("-I,--include", compile_includes, "Include directory");
     compile_cmd->add_option("-D", compile_defines, "Preprocessor define");
+    compile_cmd->add_flag("-O0", compile_o0, "Pass -O0 to CC1PSX");
     compile_cmd->add_flag("-O1", compile_o1, "Pass -O1 to CC1PSX");
     compile_cmd->add_flag("-O2", compile_o2, "Pass -O2 to CC1PSX");
     compile_cmd->add_flag("-G0", compile_g0, "Pass -G0 to CC1PSX");
     compile_cmd->add_flag("-G8", compile_g8, "Pass -G8 to CC1PSX");
-    compile_cmd->add_option("--optimize", compile_optimize, "O1 or O2");
+    compile_cmd->add_option("--optimize", compile_optimize, "O0, O1, or O2");
     compile_cmd->add_option("--small-data", compile_small, "G0 or G8");
     compile_cmd->add_option("--compiler", compile_profile, "Named compiler profile in psd.json");
     compile_cmd->add_option("--config", compile_config, "psd.json to read instead of the one next to psd");
 
     std::string build_manifest;
     std::string build_config;
+    std::vector<std::string> build_modules;
+    int build_jobs = 0;
     bool build_diff = false;
     auto* build_cmd = exe->add_subcommand("build", "Delink, compile changed sources, link, and verify");
     build_cmd->add_option("manifest", build_manifest, "JSON build manifest")->required();
     build_cmd->add_option("-o,--output", output, "Build directory");
+    build_cmd->add_option("-m,--module", build_modules, "Build and verify only the named module(s)");
+    build_cmd->add_option("-j,--jobs", build_jobs, "Parallel compile/link workers (0 = auto)");
     build_cmd->add_flag("--diff", build_diff, "Print an object diff for a module that does not match");
     build_cmd->add_option("--config", build_config, "psd.json to read instead of the one next to psd");
+
+    std::string check_source;
+    std::string check_manifest = "build.json";
+    std::string check_symbol;
+    std::string check_optimize;
+    std::string check_small;
+    std::string check_compiler;
+    std::string check_config;
+    int check_context = 3;
+    bool check_delink = false;
+    bool check_probe = false;
+    bool check_verify = false;
+    bool check_json = false;
+    auto* check_cmd = exe->add_subcommand("unit", "Compile, diff, probe flags, and verify one C unit from a manifest");
+    check_cmd->add_option("source", check_source, "C source file")->required();
+    check_cmd->add_option("-c,--manifest", check_manifest, "Build manifest (default: build.json)");
+    check_cmd->add_option("-s,--symbol", check_symbol, "Diff only this symbol");
+    check_cmd->add_option("-C,--context", check_context, "Diff context lines");
+    check_cmd->add_option("--optimize", check_optimize, "Override optimization level (O0, O1, O2)");
+    check_cmd->add_option("--small-data", check_small, "Override small-data flag (G0, G8)");
+    check_cmd->add_option("--compiler", check_compiler, "Override compiler profile from psd.json");
+    check_cmd->add_option("--config", check_config, "psd.json override");
+    check_cmd->add_flag("--delink", check_delink, "Force re-delinking before diffing");
+    check_cmd->add_flag("--probe", check_probe, "Probe O2/O1/O0 across configured compiler profiles");
+    check_cmd->add_flag("--verify", check_verify, "Link and verify the owning module against retail");
+    check_cmd->add_flag("--json", check_json, "Print machine-readable JSON diff");
+
+    std::string slice_manifest = "build.json";
+    std::string slice_module;
+    std::string slice_start;
+    std::string slice_end;
+    std::size_t slice_count = 0;
+    std::string slice_functions;
+    std::string slice_file;
+    std::string slice_optimize;
+    std::string slice_small;
+    bool slice_dry_run = false;
+    auto* slice_cmd = exe->add_subcommand("slice", "Scaffold a new contiguous C slice into config/*.txt and manifest");
+    slice_cmd->add_option("-c,--manifest", slice_manifest, "Build manifest (default: build.json)");
+    slice_cmd->add_option("-m,--module", slice_module, "Module name in manifest")->required();
+    slice_cmd->add_option("--start", slice_start, "Slice start address (hex)")->required();
+    slice_cmd->add_option("--end", slice_end, "Slice end address (hex)");
+    slice_cmd->add_option("--count", slice_count, "Number of contiguous functions starting at --start");
+    slice_cmd->add_option("--functions", slice_functions, "Override path to functions.txt");
+    slice_cmd->add_option("--file", slice_file, "Custom C source path relative to manifest");
+    slice_cmd->add_option("--optimize", slice_optimize, "Per-source optimize override (O0, O1, O2)");
+    slice_cmd->add_option("--small-data", slice_small, "Per-source small_data override (G0, G8)");
+    slice_cmd->add_flag("--dry-run", slice_dry_run, "Preview changes without modifying files");
+
+    std::string merge_manifest = "build.json";
+    std::string merge_config;
+    std::string merge_module;
+    bool merge_apply = false;
+    bool merge_list = false;
+    auto* merge_cmd = exe->add_subcommand("merge", "List or merge adjacent matched slices in a manifest");
+    merge_cmd->add_option("-c,--manifest", merge_manifest, "Build manifest (default: build.json)");
+    merge_cmd->add_option("--config", merge_config, "psd.json override");
+    merge_cmd->add_option("-m,--module", merge_module, "Module name to inspect or merge (omit for all)");
+    merge_cmd->add_flag("--list", merge_list, "List mergeable adjacent runs (default when --apply is omitted)");
+    merge_cmd->add_flag("--apply", merge_apply, "Merge adjacent slices and verify each merge byte-exact");
 
     try {
 #ifdef _WIN32
@@ -749,6 +818,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             psd::ExeLinkRequest request;
+            request.jobs = link_jobs;
             std::vector<psd::LinkOverride> overrides;
             const auto parsed_overrides = parse_link_overrides(link_overrides, overrides, request.override_dir);
             if (parsed_overrides != 0) {
@@ -805,19 +875,22 @@ int main(int argc, char** argv) {
             return matched ? 0 : 1;
         }
         if (compile_cmd->parsed()) {
-            if ((compile_o1 && compile_o2) || (compile_g0 && compile_g8)) {
+            const int opt_count = (compile_o0 ? 1 : 0) + (compile_o1 ? 1 : 0) + (compile_o2 ? 1 : 0);
+            if (opt_count > 1 || (compile_g0 && compile_g8)) {
                 fmt::print(stderr, "exe compile accepts one optimization level and one small-data size\n");
                 return 2;
             }
             std::string optimize;
-            if (compile_o1) {
+            if (compile_o0) {
+                optimize = "-O0";
+            } else if (compile_o1) {
                 optimize = "-O1";
             } else if (compile_o2) {
                 optimize = "-O2";
             }
             if (!compile_optimize.empty()) {
                 if (!optimize.empty()) {
-                    fmt::print(stderr, "exe compile accepts one of -O1, -O2, or --optimize\n");
+                    fmt::print(stderr, "exe compile accepts one of -O0, -O1, -O2, or --optimize\n");
                     return 2;
                 }
                 const auto canonical = psd::canonical_optimize(compile_optimize);
@@ -883,6 +956,8 @@ int main(int argc, char** argv) {
                 request.config = psd::path_from_utf8(build_config);
             }
             request.show_diff = build_diff;
+            request.modules = build_modules;
+            request.jobs = build_jobs;
             const auto built = psd::build_modules(request);
             if (!built) {
                 fmt::print(stderr, "{}\n", built.message());
@@ -907,6 +982,182 @@ int main(int argc, char** argv) {
                 }
             }
             return matched ? 0 : 1;
+        }
+        if (check_cmd->parsed()) {
+            psd::CheckUnitRequest req;
+            req.manifest = psd::path_from_utf8(check_manifest);
+            req.source = psd::path_from_utf8(check_source);
+            if (!check_config.empty()) {
+                req.config = psd::path_from_utf8(check_config);
+            }
+            req.symbol = check_symbol;
+            if (!check_optimize.empty()) {
+                const auto canonical = psd::canonical_optimize(check_optimize);
+                if (!canonical) {
+                    fmt::print(stderr, "{}\n", canonical.message());
+                    return 2;
+                }
+                req.optimize = canonical.value();
+            }
+            if (!check_small.empty()) {
+                const auto canonical = psd::canonical_small_data(check_small);
+                if (!canonical) {
+                    fmt::print(stderr, "{}\n", canonical.message());
+                    return 2;
+                }
+                req.small_data = canonical.value();
+            }
+            req.compiler = check_compiler;
+            req.context = static_cast<std::size_t>(std::max(0, check_context));
+            req.force_delink = check_delink;
+            req.probe = check_probe;
+            req.verify = check_verify;
+            req.json = check_json;
+            const auto report = psd::check_unit(req);
+            if (!report) {
+                fmt::print(stderr, "{}\n", report.message());
+                return 1;
+            }
+            const auto& r = report.value();
+            if (r.delinked && !check_json) {
+                fmt::print("[delink] refreshed in {:.2f}s\n", r.delink_seconds);
+            }
+            if (check_probe) {
+                fmt::print("Probing {} ({}):\n", r.source_key, check_symbol.empty() ? "all symbols" : check_symbol);
+                fmt::print("{:<14} {:<5} {:<4} {:>8}  {:>14}  {:>6}\n", "Compiler", "Opt", "G", "Match", "Matched/Total", "Time");
+                fmt::print("{}\n", std::string(60, '-'));
+                for (const auto& row : r.probe_rows) {
+                    if (!row.ok) {
+                        fmt::print("{:<14} {:<5} {:<4} {:>8}  {:>14}  {:5.2f}s\n", row.compiler, row.optimize, row.small_data,
+                                   "ERR", "failed", row.seconds);
+                        continue;
+                    }
+                    const auto ratio = fmt::format("{}/{}", row.matched, row.total);
+                    fmt::print("{:<14} {:<5} {:<4} {:7.1f}%  {:>14}  {:5.2f}s{}\n", row.compiler, row.optimize, row.small_data,
+                               row.percent, ratio, row.seconds, row.match ? " *" : "");
+                }
+                return r.match ? 0 : 1;
+            }
+            if (check_json) {
+                fmt::print("{}\n", psd::format_obj_diff_json(r.diff));
+            } else {
+                fmt::print("[compile] {} ({}, {} {}) in {:.2f}s\n", r.source_key, r.module_name, r.optimize, r.small_data,
+                           r.compile_seconds);
+                fmt::print("{}", psd::format_obj_diff(r.diff, check_context));
+            }
+            if (r.verified) {
+                if (!check_json) {
+                    fmt::print("[verify] module '{}' {} in {:.2f}s\n", r.module_name, r.verify_match ? "match" : "mismatch",
+                               r.verify_seconds);
+                }
+                if (!r.verify_match && !r.verify_detail.empty()) {
+                    fmt::print(stderr, "{}\n", r.verify_detail);
+                }
+                return r.verify_match ? 0 : 1;
+            }
+            return r.match ? 0 : 1;
+        }
+        if (slice_cmd->parsed()) {
+            const auto start_val = parse_cli_u32(slice_start);
+            if (!start_val) {
+                fmt::print(stderr, "--start {}\n", start_val.message());
+                return 2;
+            }
+            psd::ScaffoldSliceRequest req;
+            req.manifest = psd::path_from_utf8(slice_manifest);
+            req.module = slice_module;
+            req.start = start_val.value();
+            if (!slice_end.empty()) {
+                const auto end_val = parse_cli_u32(slice_end);
+                if (!end_val) {
+                    fmt::print(stderr, "--end {}\n", end_val.message());
+                    return 2;
+                }
+                req.end = end_val.value();
+            }
+            req.count = slice_count;
+            if (!slice_functions.empty()) {
+                req.functions_file = psd::path_from_utf8(slice_functions);
+            }
+            req.source_file = slice_file;
+            req.optimize = slice_optimize;
+            req.small_data = slice_small;
+            req.dry_run = slice_dry_run;
+            const auto report = psd::scaffold_slice(req);
+            if (!report) {
+                fmt::print(stderr, "{}\n", report.message());
+                return 1;
+            }
+            const auto& r = report.value();
+            fmt::print("Module:   {} (current slices: {})\n", r.module_name, r.existing_slices);
+            fmt::print("Slice:    {}  .text [0x{:08X}, 0x{:08X})  ({} functions)\n", r.source_file, r.start, r.end,
+                       r.function_count);
+            fmt::print("New syms: {}", r.added_symbols.size());
+            if (!r.added_cross_symbols.empty()) {
+                fmt::print(" (+{} cross-module)", r.added_cross_symbols.size());
+            }
+            fmt::print("\nNew rels: {}\n", r.added_relocs.size());
+            for (std::size_t i = 0; i < std::min<std::size_t>(r.added_symbols.size(), 10U); ++i) {
+                fmt::print("  +sym {}\n", r.added_symbols[i]);
+            }
+            for (std::size_t i = 0; i < std::min<std::size_t>(r.added_relocs.size(), 10U); ++i) {
+                fmt::print("  +rel {}\n", r.added_relocs[i]);
+            }
+            if (r.added_relocs.size() > 10U) {
+                fmt::print("  ... (+{} more relocs)\n", r.added_relocs.size() - 10U);
+            }
+            if (r.wrote_stub) {
+                fmt::print("Wrote stub: {}\n", r.source_file);
+            }
+            return 0;
+        }
+        if (merge_cmd->parsed()) {
+            (void)merge_list;
+            psd::MergeSlicesRequest req;
+            req.manifest = psd::path_from_utf8(merge_manifest);
+            if (!merge_config.empty()) {
+                req.config = psd::path_from_utf8(merge_config);
+            }
+            req.module = merge_module;
+            req.apply = merge_apply;
+            const auto report = psd::merge_slices(req);
+            if (!report) {
+                fmt::print(stderr, "{}\n", report.message());
+                return 1;
+            }
+            std::size_t total_runs = 0;
+            std::size_t total_mergeable = 0;
+            for (const auto& m : report.value().modules) {
+                std::size_t m_saved = 0;
+                for (const auto& run : m.runs) {
+                    m_saved += run.absorbed_files.size();
+                }
+                total_runs += m.runs.size();
+                total_mergeable += m_saved;
+                fmt::print("{:<8} slices={:<4} adjacent_runs={:<3} mergeable_slices={}\n", m.module_name, m.slice_count,
+                           m.runs.size(), m_saved);
+                for (const auto& run : m.runs) {
+                    std::string chain = run.keep_file;
+                    for (const auto& drop : run.absorbed_files) {
+                        chain += " + " + drop;
+                    }
+                    if (merge_apply) {
+                        const auto status = run.merged ? "MERGED"
+                                                       : (!run.static_collisions.empty() ? "SKIP (static collision)"
+                                                                                         : ("ROLLBACK: " + run.error));
+                        fmt::print("         [0x{:08X}..0x{:08X}) {} [{}]\n", run.start, run.end, chain, status);
+                    } else {
+                        fmt::print("         [0x{:08X}..0x{:08X}) {}\n", run.start, run.end, chain);
+                    }
+                }
+            }
+            if (merge_apply) {
+                fmt::print("Merged {} adjacent slice(s).\n", report.value().merged_slices);
+            } else {
+                fmt::print("Total mergeable runs: {} (saves {} slices / ~{} PSYLINK objects)\n", total_runs, total_mergeable,
+                           total_mergeable * 2U);
+            }
+            return 0;
         }
     } catch (const std::exception& exception) {
         fmt::print(stderr, "{}\n", exception.what());

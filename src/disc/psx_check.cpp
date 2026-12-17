@@ -1036,7 +1036,14 @@ Result<void> run_dos_psyq(const ToolConfig& config, const std::filesystem::path&
             return Error{"could not write the DOS emulator config"};
         }
         conf << "[sdl]\r\nfullscreen=false\r\nautolock=false\r\noutput=surface\r\n\r\n"
-             << "[dosbox]\r\nstartup_verbosity=quiet\r\n\r\n"
+             << "[dosbox]\r\nstartup_verbosity=quiet\r\nfastbioslogo=true\r\n\r\n"
+             << "[cpu]\r\ncore=dynamic\r\ncycles=max\r\n\r\n"
+             << "[mixer]\r\nnosound=true\r\n\r\n"
+             << "[midi]\r\nmpu401=none\r\nmididevice=none\r\n\r\n"
+             << "[sblaster]\r\nsbtype=none\r\n\r\n"
+             << "[gus]\r\ngus=false\r\n\r\n"
+             << "[speaker]\r\npcspeaker=false\r\n\r\n"
+             << "[joystick]\r\njoysticktype=none\r\n\r\n"
              << "[dos]\r\nver=7.1\r\nlfn=true\r\n\r\n"
              << "[autoexec]\r\n"
              << "mount c \"" << directory.string() << "\"\r\n"
@@ -1045,12 +1052,21 @@ Result<void> run_dos_psyq(const ToolConfig& config, const std::filesystem::path&
              << "call psdrun.bat\r\n"
              << "exit\r\n";
     }
-    auto command = std::string("cd ") +
+    auto dosbox_name = config.dosbox.filename().string();
+    for (auto& ch : dosbox_name) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    const bool is_dosbox_x = dosbox_name.find("dosbox-x") != std::string::npos;
+    const std::string extra_flags = is_dosbox_x ? " -fastlaunch -nogui" : "";
+    auto command = std::string(
 #ifdef _WIN32
-                   "/d " +
+                       "set SDL_VIDEODRIVER=dummy&& set SDL_AUDIODRIVER=dummy&& cd /d "
+#else
+                       "SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy cd "
 #endif
+                       ) +
                    command_quote(directory.string()) + " && " + command_quote(config.dosbox.string()) +
-                   " -noconfig -conf " + command_quote(conf_path.filename().string()) + " > " +
+                   " -noconfig -conf " + command_quote(conf_path.filename().string()) + extra_flags + " > " +
                    command_quote("dosbox.log") + " 2>&1";
     const auto dosbox_log = directory / "dosbox.log";
     if (std::system(command.c_str()) != 0) {
