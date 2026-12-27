@@ -71,6 +71,7 @@ struct ScaffoldSliceRequest {
     std::string optimize;
     std::string small_data;
     bool dry_run = false;
+    bool no_extend = false;
 };
 
 struct ScaffoldSliceReport {
@@ -84,9 +85,31 @@ struct ScaffoldSliceReport {
     std::vector<std::string> added_cross_symbols;
     std::vector<std::string> added_relocs;
     bool wrote_stub = false;
+    bool extended_existing = false;
 };
 
 Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request);
+
+struct FunctionContextRequest {
+    std::filesystem::path manifest;
+    std::string module;
+    std::uint32_t start = 0;
+    std::optional<std::uint32_t> end;
+    std::size_t count = 0;
+    std::filesystem::path functions_file;
+    std::size_t max_structs = 12;
+    bool include_hexrays = true;
+};
+
+struct FunctionContextReport {
+    std::string module_name;
+    std::uint32_t start = 0;
+    std::uint32_t end = 0;
+    std::size_t function_count = 0;
+    std::string markdown;
+};
+
+Result<FunctionContextReport> build_function_context(const FunctionContextRequest& request);
 
 struct MergeSlicesRequest {
     std::filesystem::path manifest;

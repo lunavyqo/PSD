@@ -130,8 +130,192 @@ TEST_CASE("exe merge detects adjacent slice runs and static collisions") {
     CHECK(rep.modules[0].runs[0].absorbed_files.size() == 2U);
     CHECK(rep.modules[0].runs[0].static_collisions.size() == 1U);
 
-    // CLI help checks for all three new subcommands
+    // CLI help checks for all four new subcommands
     CHECK(psd::test::run_psd({L"exe", L"unit", L"--help"}).code == 0);
     CHECK(psd::test::run_psd({L"exe", L"slice", L"--help"}).code == 0);
     CHECK(psd::test::run_psd({L"exe", L"merge", L"--help"}).code == 0);
+    CHECK(psd::test::run_psd({L"exe", L"context", L"--help"}).code == 0);
+}
+
+TEST_CASE("exe slice extends adjacent slices without duplicates, sorts configs, and preserves build.json formatting") {
+    const auto dir = psd::test::make_temp_dir("exe-slice-clean");
+    std::vector<std::uint8_t> bin(0x100, 0);
+    // Function 1 @ 0x80065A84 (0x10B): lui $v0, 0x8007; lw $v0, 0x1004($v0); jr $ra; nop
+    write_u32(bin, 0x00, 0x3C028007U);
+    write_u32(bin, 0x04, 0x8C421004U);
+    write_u32(bin, 0x08, 0x03E00008U);
+    write_u32(bin, 0x0C, 0x00000000U);
+    // Function 2 @ 0x80065A94 (0x10B): lui $v0, 0x8007; lw $v0, 0x1008($v0); jr $ra; nop
+    write_u32(bin, 0x10, 0x3C028007U);
+    write_u32(bin, 0x14, 0x8C421008U);
+    write_u32(bin, 0x18, 0x03E00008U);
+    write_u32(bin, 0x1C, 0x00000000U);
+    // Function 3 @ 0x80065AB4 (0x10B, non-adjacent): jr $ra; nop; nop; nop
+    write_u32(bin, 0x30, 0x03E00008U);
+    psd::test::must(psd::write_binary_file(dir / "mod.bin", bin));
+
+    write_text(dir / "config" / "mod.delinks.txt",
+               ".text start:0x80065A84 end:0x80066000 kind:code align:4\n"
+               ".data start:0x80070000 end:0x80072000 kind:data align:4\n"
+               "src/mod/mod_80065A84.c:\n"
+               "    .text start:0x80065A84 end:0x80065A94\n");
+    write_text(dir / "config" / "mod.symbols.txt",
+               "func_80065A84 kind:function(size=0x10) addr:0x80065A84\n"
+               "D_80071000 kind:data addr:0x80071000\n"
+               "D_80071020 kind:data addr:0x80071020\n");
+    write_text(dir / "config" / "mod.relocs.txt",
+               "from:0x80065A84 kind:hi to:0x80071004 module:mod\n"
+               "from:0x80065AF0 kind:hi to:0x80071020 module:mod\n");
+    write_text(dir / "asm" / "mod.bin" / "functions.txt",
+               "80065A84 00000010 func_80065A84\n"
+               "80065A94 00000010 func_80065A94\n"
+               "80065AB4 00000010 func_80065AB4\n");
+    write_text(dir / "src" / "mod" / "mod_80065A84.c", "#include \"common.h\"\nvoid func_80065A84(void) {}\n");
+    const std::string original_manifest =
+        "{\n"
+        "    \"output\": \"build\",\n"
+        "    \"modules\": [\n"
+        "        {\n"
+        "            \"name\": \"mod\",\n"
+        "            \"object\": \"mod.bin\",\n"
+        "            \"delinks\": \"config/mod.delinks.txt\",\n"
+        "            \"symbols\": \"config/mod.symbols.txt\",\n"
+        "            \"relocs\": \"config/mod.relocs.txt\",\n"
+        "            \"base\": \"0x80065A84\",\n"
+        "            \"sources\": [\n"
+        "                \"src/mod/mod_80065A84.c\"\n"
+        "            ]\n"
+        "        }\n"
+        "    ]\n"
+        "}\n";
+    write_text(dir / "build.json", original_manifest);
+
+    // 1. Slicing adjacent function 2 extends src/mod/mod_80065A84.c in place (no duplicate block, build.json untouched)
+    psd::ScaffoldSliceRequest ext_req;
+    ext_req.manifest = dir / "build.json";
+    ext_req.module = "mod";
+    ext_req.start = 0x80065A94U;
+    ext_req.count = 1;
+    const auto ext_rep = psd::test::must(psd::scaffold_slice(ext_req));
+    CHECK(ext_rep.extended_existing);
+    CHECK(ext_rep.source_file == "src/mod/mod_80065A84.c");
+    const auto delinks_after = psd::test::must(psd::read_binary_file(dir / "config" / "mod.delinks.txt"));
+    const std::string delinks_str(delinks_after.begin(), delinks_after.end());
+    CHECK(delinks_str.find("start:0x80065A84 end:0x80065AA4") != std::string::npos);
+    CHECK(delinks_str.find("src/mod/mod_80065A84.c:") == delinks_str.rfind("src/mod/mod_80065A84.c:"));
+
+    // Verify symbols and relocs were inserted in sorted address order
+    const auto syms_after = psd::test::must(psd::read_binary_file(dir / "config" / "mod.symbols.txt"));
+    const std::string syms_str(syms_after.begin(), syms_after.end());
+    CHECK(syms_str.find("D_80071000") < syms_str.find("D_80071008"));
+    CHECK(syms_str.find("D_80071008") < syms_str.find("D_80071020"));
+
+    const auto rels_after = psd::test::must(psd::read_binary_file(dir / "config" / "mod.relocs.txt"));
+    const std::string rels_str(rels_after.begin(), rels_after.end());
+    CHECK(rels_str.find("from:0x80065A84") < rels_str.find("from:0x80065A94"));
+    CHECK(rels_str.find("from:0x80065A94") < rels_str.find("from:0x80065AF0"));
+
+    // build.json untouched for extension
+    const auto m1 = psd::test::must(psd::read_binary_file(dir / "build.json"));
+    CHECK(std::string(m1.begin(), m1.end()) == original_manifest);
+
+    // 2. Slicing non-adjacent function 3 inserts 1 surgical line preserving 4-space indentation
+    psd::ScaffoldSliceRequest new_req;
+    new_req.manifest = dir / "build.json";
+    new_req.module = "mod";
+    new_req.start = 0x80065AB4U;
+    new_req.count = 1;
+    const auto new_rep = psd::test::must(psd::scaffold_slice(new_req));
+    CHECK(!new_rep.extended_existing);
+    CHECK(new_rep.source_file == "src/mod/mod_80065AB4.c");
+    const auto m2 = psd::test::must(psd::read_binary_file(dir / "build.json"));
+    const std::string m2_str(m2.begin(), m2.end());
+    CHECK(m2_str.find("                \"src/mod/mod_80065A84.c\",\n                \"src/mod/mod_80065AB4.c\"\n") != std::string::npos);
+    CHECK(m2_str.find("    \"output\": \"build\",") != std::string::npos);
+}
+
+TEST_CASE("exe context bundles disasm, Hex-Rays, interior offsets, transitive structs, callee call sites, and rodata") {
+    const auto dir = psd::test::make_temp_dir("exe-context");
+    std::vector<std::uint8_t> bin(0x200, 0);
+    // 0x80065A84: lui $v0, 0x8006; lw $v0, 0x5B88($v0) -> 0x80065B88 (interior +0x04 of D_80065B84)
+    // 0x80065A8C: lui $at, 0x8006; addu $at, $at, $a3; lhu $a0, 0x5BC0($at) -> 0x80065BC0 (indexed array -> rodata string "hello!")
+    // 0x80065A98: jal 0x80065AC0 (untyped callee)
+    // 0x80065A9C: nop
+    // 0x80065AA0: jr $ra; nop
+    write_u32(bin, 0x00, 0x3C028006U);
+    write_u32(bin, 0x04, 0x8C425B88U);
+    write_u32(bin, 0x08, 0x3C018006U);  // lui $at, 0x8006
+    write_u32(bin, 0x0C, 0x00270821U);  // addu $at, $at, $a3
+    write_u32(bin, 0x10, 0x94245BC0U);  // lhu $a0, 0x5BC0($at)
+    write_u32(bin, 0x14, 0x0C0196B0U);  // jal 0x80065AC0
+    write_u32(bin, 0x18, 0x00000000U);
+    write_u32(bin, 0x1C, 0x03E00008U);
+    write_u32(bin, 0x20, 0x00000000U);
+    const char msg[] = "hello!";
+    for (std::size_t i = 0; i < sizeof(msg); ++i) {
+        bin[0x13C + i] = static_cast<std::uint8_t>(msg[i]);  // 0x80065A84 + 0x13C = 0x80065BC0
+    }
+    psd::test::must(psd::write_binary_file(dir / "mod.bin", bin));
+
+    write_text(dir / "config" / "mod.delinks.txt",
+               ".text start:0x80065A84 end:0x80065B80 kind:code align:4\n"
+               ".rodata start:0x80065B84 end:0x80065C84 kind:rodata align:4\n");
+    write_text(dir / "config" / "mod.symbols.txt",
+               "func_80065A84 kind:function(size=0x20) addr:0x80065A84\n"
+               "func_80065AC0 kind:function(size=0x10) addr:0x80065AC0\n"
+               "D_80065B84 kind:data addr:0x80065B84\n");
+    write_text(dir / "config" / "mod.relocs.txt", "");
+    write_text(dir / "asm" / "mod.bin" / "functions.txt",
+               "80065A84 00000024 func_80065A84\n"
+               "80065AC0 00000010 func_80065AC0\n");
+    write_text(dir / "asm" / "mod.bin" / "text.s",
+               "func_80065A84:\n"
+               "    /* 0000 80065A84 3C028006 */  lui $v0, 0x8006 # comment\n"
+               "    /* 0004 80065A88 8C425B88 */  lw $v0, 0x5B88($v0)\n");
+    write_text(dir / "build" / "ida" / "decompiled" / "mod" / "func_80065A84.c",
+               "void func_80065A84(void) { func_80065AC0(\"hello!\"); }\n");
+    write_text(dir / "include" / "mod.h",
+               "typedef struct InnerRec {\n"
+               "    short x;\n"
+               "} InnerRec;\n\n"
+               "typedef struct OuterRec {\n"
+               "    InnerRec inner;\n"
+               "    int flags;\n"
+               "} OuterRec;\n\n"
+               "extern OuterRec D_80065B84;\n");
+    write_text(dir / "src" / "mod" / "caller.c",
+               "void test_caller(void) {\n"
+               "    func_80065AC0(\"sample\");\n"
+               "}\n");
+    write_text(dir / "build.json",
+               "{\n"
+               "  \"output\": \"build\",\n"
+               "  \"modules\": [\n"
+               "    {\n"
+               "      \"name\": \"mod\",\n"
+               "      \"object\": \"mod.bin\",\n"
+               "      \"delinks\": \"config/mod.delinks.txt\",\n"
+               "      \"symbols\": \"config/mod.symbols.txt\",\n"
+               "      \"relocs\": \"config/mod.relocs.txt\",\n"
+               "      \"base\": \"0x80065A84\",\n"
+               "      \"sources\": []\n"
+               "    }\n"
+               "  ]\n"
+               "}\n");
+
+    psd::FunctionContextRequest req;
+    req.manifest = dir / "build.json";
+    req.module = "mod.bin";  // verifies binary-filename matching too
+    req.start = 0x80065A84U;
+    const auto rep = psd::test::must(psd::build_function_context(req));
+    CHECK(rep.module_name == "mod");
+    CHECK(rep.function_count == 1U);
+    CHECK(rep.markdown.find("80065A84: lui $v0, 0x8006") != std::string::npos);
+    CHECK(rep.markdown.find("Hex-Rays") != std::string::npos);
+    CHECK(rep.markdown.find("D_80065B84 + 0x4") != std::string::npos);
+    CHECK(rep.markdown.find("extern OuterRec D_80065B84;") != std::string::npos);
+    CHECK(rep.markdown.find("typedef struct OuterRec") != std::string::npos);
+    CHECK(rep.markdown.find("typedef struct InnerRec") != std::string::npos);
+    CHECK(rep.markdown.find("func_80065AC0(\"sample\")") != std::string::npos);
+    CHECK(rep.markdown.find("str \"hello!\"") != std::string::npos);
 }
