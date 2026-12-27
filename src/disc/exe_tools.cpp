@@ -344,19 +344,26 @@ std::string render_delinks(const ParsedDelinks& parsed) {
     return join_lines(lines);
 }
 
+std::optional<std::uint32_t> extract_line_addr(std::string_view line, bool is_reloc);
+
 std::map<std::uint32_t, std::string> parse_symbol_addrs(const std::filesystem::path& path) {
     std::map<std::uint32_t, std::string> out;
     const auto text = read_text(path);
     if (!text) {
         return out;
     }
-    static const std::regex sym_re(R"(^(\S+)\s+kind:\S+\s+addr:0x([0-9A-Fa-f]+)\b)");
     for (const auto& line : split_lines(text.value())) {
-        std::smatch m;
         const auto trimmed = trim_copy(line);
-        if (std::regex_search(trimmed, m, sym_re)) {
-            const auto addr = static_cast<std::uint32_t>(std::stoul(m[2].str(), nullptr, 16));
-            out[addr] = m[1].str();
+        if (trimmed.empty() || trimmed[0] == '#') {
+            continue;
+        }
+        const auto sp = trimmed.find_first_of(" \t");
+        if (sp == std::string::npos) {
+            continue;
+        }
+        const auto addr = extract_line_addr(trimmed, false);
+        if (addr) {
+            out[*addr] = trimmed.substr(0, sp);
         }
     }
     return out;
@@ -368,12 +375,12 @@ std::set<std::uint32_t> parse_reloc_froms(const std::filesystem::path& path) {
     if (!text) {
         return out;
     }
-    static const std::regex rel_re(R"(^from:0x([0-9A-Fa-f]+)\b)");
     for (const auto& line : split_lines(text.value())) {
-        std::smatch m;
         const auto trimmed = trim_copy(line);
-        if (std::regex_search(trimmed, m, rel_re)) {
-            out.insert(static_cast<std::uint32_t>(std::stoul(m[1].str(), nullptr, 16)));
+        if (trimmed.rfind("from:0x", 0) == 0) {
+            if (const auto addr = extract_line_addr(trimmed, true)) {
+                out.insert(*addr);
+            }
         }
     }
     return out;
@@ -523,10 +530,21 @@ void scan_mips_relocs(const LoadedModuleImage& image, std::uint32_t start, std::
             continue;
         }
         if (op == 0U) {
-            if (rd != 0U) {
+            const auto funct = word & 0x3FU;
+            if ((funct == 0x20U || funct == 0x21U) && rd != 0U) {
+                // Preserve pending lui across indexed global array addressing: lui $at, hi; addu $at, $at, $idx; lw $v0, lo($at)
+                const auto it_rs = pending_lui.find(rs);
+                const auto it_rt = pending_lui.find(rt);
+                if (it_rs != pending_lui.end() && it_rt == pending_lui.end()) {
+                    pending_lui[rd] = it_rs->second;
+                } else if (it_rt != pending_lui.end() && it_rs == pending_lui.end()) {
+                    pending_lui[rd] = it_rt->second;
+                } else {
+                    pending_lui.erase(rd);
+                }
+            } else if (rd != 0U) {
                 pending_lui.erase(rd);
             }
-            const auto funct = word & 0x3FU;
             if (funct == 8U || funct == 9U) {
                 pending_lui.clear();
             }
@@ -540,24 +558,325 @@ void scan_mips_relocs(const LoadedModuleImage& image, std::uint32_t start, std::
     }
 }
 
-Result<void> append_lines_to_file(const std::filesystem::path& path, const std::vector<std::string>& lines) {
-    if (lines.empty()) {
+bool module_matches(const BuildModule& m, std::string_view query) {
+    if (iequals(m.spec.name, query)) {
+        return true;
+    }
+    const auto bin_name = path_to_utf8(m.spec.binary.filename());
+    return iequals(bin_name, query);
+}
+
+std::optional<std::uint32_t> extract_line_addr(std::string_view line, bool is_reloc) {
+    const std::string_view tag = is_reloc ? "from:0x" : "addr:0x";
+    const auto pos = line.find(tag);
+    if (pos == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto hex_start = pos + tag.size();
+    std::size_t hex_end = hex_start;
+    while (hex_end < line.size() && std::isxdigit(static_cast<unsigned char>(line[hex_end])) != 0) {
+        ++hex_end;
+    }
+    if (hex_end == hex_start) {
+        return std::nullopt;
+    }
+    try {
+        return static_cast<std::uint32_t>(std::stoul(std::string(line.substr(hex_start, hex_end - hex_start)), nullptr, 16));
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+Result<void> insert_sorted_lines_by_addr(const std::filesystem::path& path, const std::vector<std::string>& new_lines,
+                                         bool is_reloc) {
+    if (new_lines.empty()) {
         return {};
     }
-    std::string content;
+    std::vector<std::string> lines;
     std::error_code ec;
     if (std::filesystem::is_regular_file(path, ec)) {
         const auto existing = read_text(path);
         if (!existing) {
             return existing.error();
         }
-        content = existing.value();
-        if (!content.empty() && content.back() != '\n') {
-            content.push_back('\n');
+        lines = split_lines(existing.value());
+    }
+
+    std::set<std::uint32_t> existing_addrs;
+    for (const auto& l : lines) {
+        if (const auto a = extract_line_addr(l, is_reloc)) {
+            existing_addrs.insert(*a);
         }
     }
-    content += join_lines(lines);
-    return write_text(path, content);
+
+    std::vector<std::pair<std::uint32_t, std::string>> to_insert;
+    for (const auto& l : new_lines) {
+        const auto a = extract_line_addr(l, is_reloc);
+        if (a) {
+            if (!existing_addrs.insert(*a).second) {
+                continue;
+            }
+            to_insert.emplace_back(*a, l);
+        } else {
+            to_insert.emplace_back(0xFFFFFFFFU, l);
+        }
+    }
+    if (to_insert.empty()) {
+        return {};
+    }
+    std::stable_sort(to_insert.begin(), to_insert.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    for (const auto& [addr, line] : to_insert) {
+        std::size_t insert_at = lines.size();
+        bool found_greater = false;
+        std::size_t last_addressed = lines.size();
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            if (const auto cur = extract_line_addr(lines[i], is_reloc)) {
+                last_addressed = i;
+                if (*cur > addr) {
+                    insert_at = i;
+                    found_greater = true;
+                    break;
+                }
+            }
+        }
+        if (!found_greater && last_addressed < lines.size()) {
+            insert_at = last_addressed + 1U;
+        }
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insert_at), line);
+    }
+
+    return write_text(path, join_lines(lines));
+}
+
+std::optional<std::uint32_t> extract_source_addr_hint(std::string_view src_path, const ParsedDelinks& delinks) {
+    const auto wanted = lower_copy(forward_slashes(std::string(src_path)));
+    for (const auto& sl : delinks.slices) {
+        if (sl.has_text && lower_copy(forward_slashes(sl.name)) == wanted) {
+            return sl.text_start;
+        }
+    }
+    static const std::regex addr_re(R"(_([0-9A-Fa-f]{8})\.c$)");
+    std::smatch m;
+    const std::string s(src_path);
+    if (std::regex_search(s, m, addr_re)) {
+        try {
+            return static_cast<std::uint32_t>(std::stoul(m[1].str(), nullptr, 16));
+        } catch (...) {
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> insert_source_into_manifest_text(std::string_view manifest_text, std::string_view module_name,
+                                                            std::string_view source_file, std::string_view optimize,
+                                                            std::string_view small_data, std::uint32_t slice_start,
+                                                            const ParsedDelinks& delinks) {
+    const bool has_crlf = manifest_text.find("\r\n") != std::string_view::npos;
+    auto lines = split_lines(manifest_text);
+
+    // Find the module object matching "name": "<module_name>"
+    const std::string name_needle = "\"" + lower_copy(module_name) + "\"";
+    std::size_t mod_line = lines.size();
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const auto low = lower_copy(lines[i]);
+        if (low.find("\"name\"") != std::string::npos && low.find(name_needle) != std::string::npos) {
+            mod_line = i;
+            break;
+        }
+    }
+    if (mod_line == lines.size()) {
+        return std::nullopt;
+    }
+
+    // Locate "sources": [ ... ] inside that module before the next module's "name"
+    std::size_t sources_open = lines.size();
+    for (std::size_t i = mod_line + 1U; i < lines.size(); ++i) {
+        const auto low = lower_copy(lines[i]);
+        if (low.find("\"name\"") != std::string::npos) {
+            break;
+        }
+        if (low.find("\"sources\"") != std::string::npos && lines[i].find('[') != std::string::npos) {
+            sources_open = i;
+            break;
+        }
+    }
+    if (sources_open == lines.size()) {
+        return std::nullopt;
+    }
+
+    auto leading_spaces = [](std::string_view s) {
+        std::size_t n = 0;
+        while (n < s.size() && (s[n] == ' ' || s[n] == '\t')) {
+            ++n;
+        }
+        return std::string(s.substr(0, n));
+    };
+
+    const std::string src_indent = leading_spaces(lines[sources_open]);
+    const std::string unit_indent = src_indent.size() >= 2U ? std::string(src_indent.size() / 2U, ' ') : std::string("  ");
+    const bool use_inline_empty = lines[sources_open].find(']') != std::string::npos;
+
+    auto format_entry = [&](const std::string& indent) -> std::vector<std::string> {
+        if (optimize.empty() && small_data.empty()) {
+            return {indent + "\"" + std::string(source_file) + "\""};
+        }
+        std::vector<std::string> out;
+        out.push_back(indent + "{");
+        const std::string inner = indent + unit_indent;
+        out.push_back(inner + "\"file\": \"" + std::string(source_file) + "\",");
+        if (!optimize.empty()) {
+            out.push_back(inner + "\"optimize\": \"" + std::string(optimize) + "\"" + (small_data.empty() ? "" : ","));
+        }
+        if (!small_data.empty()) {
+            out.push_back(inner + "\"small_data\": \"" + std::string(small_data) + "\"");
+        }
+        out.push_back(indent + "}");
+        return out;
+    };
+
+    auto join_preserved = [&](const std::vector<std::string>& out_lines) {
+        const std::string eol = has_crlf ? "\r\n" : "\n";
+        std::string out;
+        for (const auto& l : out_lines) {
+            out += l;
+            out += eol;
+        }
+        return out;
+    };
+
+    if (use_inline_empty) {
+        // Handle single-line "sources": [] or "sources": ["a.c"]
+        const auto lbrack = lines[sources_open].find('[');
+        const auto rbrack = lines[sources_open].rfind(']');
+        if (lbrack == std::string::npos || rbrack == std::string::npos || rbrack <= lbrack) {
+            return std::nullopt;
+        }
+        const auto inside = trim_copy(lines[sources_open].substr(lbrack + 1U, rbrack - lbrack - 1U));
+        if (!inside.empty()) {
+            return std::nullopt;
+        }
+        const auto trailing = lines[sources_open].substr(rbrack + 1U);
+        const std::string entry_indent = src_indent + (src_indent.size() >= 4U ? "    " : "  ");
+        std::vector<std::string> replacement;
+        replacement.push_back(lines[sources_open].substr(0, lbrack + 1U));
+        for (auto& el : format_entry(entry_indent)) {
+            replacement.push_back(std::move(el));
+        }
+        replacement.push_back(src_indent + "]" + trailing);
+        lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(sources_open));
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(sources_open), replacement.begin(), replacement.end());
+        return join_preserved(lines);
+    }
+
+    // Multi-line sources array: find matching closing ']' and parse top-level items
+    struct ArrayItem {
+        std::size_t start_line = 0;
+        std::size_t end_line = 0;
+        std::string path;
+        std::optional<std::uint32_t> addr;
+    };
+    std::vector<ArrayItem> items;
+    std::size_t sources_close = lines.size();
+    int brace_depth = 0;
+    std::string entry_indent;
+    static const std::regex str_item_re(R"(^\s*\"([^\"]+)\"\s*,?\s*$)");
+    static const std::regex obj_file_re(R"(\"file\"\s*:\s*\"([^\"]+)\")");
+
+    std::size_t i = sources_open + 1U;
+    while (i < lines.size()) {
+        const auto trimmed = trim_copy(lines[i]);
+        if (brace_depth == 0 && !trimmed.empty() && trimmed[0] == ']') {
+            sources_close = i;
+            break;
+        }
+        if (brace_depth == 0) {
+            std::smatch m;
+            if (std::regex_match(lines[i], m, str_item_re)) {
+                if (entry_indent.empty()) {
+                    entry_indent = leading_spaces(lines[i]);
+                }
+                ArrayItem item;
+                item.start_line = i;
+                item.end_line = i;
+                item.path = m[1].str();
+                item.addr = extract_source_addr_hint(item.path, delinks);
+                items.push_back(std::move(item));
+                ++i;
+                continue;
+            }
+            if (!trimmed.empty() && trimmed[0] == '{') {
+                if (entry_indent.empty()) {
+                    entry_indent = leading_spaces(lines[i]);
+                }
+                ArrayItem item;
+                item.start_line = i;
+                int d = 0;
+                for (; i < lines.size(); ++i) {
+                    for (char ch : lines[i]) {
+                        if (ch == '{') {
+                            ++d;
+                        } else if (ch == '}') {
+                            --d;
+                        }
+                    }
+                    std::smatch mf;
+                    if (item.path.empty() && std::regex_search(lines[i], mf, obj_file_re)) {
+                        item.path = mf[1].str();
+                    }
+                    if (d <= 0) {
+                        item.end_line = i;
+                        break;
+                    }
+                }
+                item.addr = extract_source_addr_hint(item.path, delinks);
+                items.push_back(std::move(item));
+                ++i;
+                continue;
+            }
+        }
+        ++i;
+    }
+    if (sources_close == lines.size()) {
+        return std::nullopt;
+    }
+    if (entry_indent.empty()) {
+        entry_indent = src_indent + (src_indent.size() >= 4U ? "    " : "  ");
+    }
+
+    const auto wanted_lower = lower_copy(forward_slashes(std::string(source_file)));
+    for (const auto& item : items) {
+        if (lower_copy(forward_slashes(item.path)) == wanted_lower) {
+            return std::string(manifest_text);
+        }
+    }
+
+    std::size_t insert_idx = items.size();
+    for (std::size_t k = 0; k < items.size(); ++k) {
+        if (items[k].addr.has_value() && *items[k].addr > slice_start) {
+            insert_idx = k;
+            break;
+        }
+    }
+
+    auto entry_lines = format_entry(entry_indent);
+    const bool inserting_at_end = (insert_idx == items.size());
+    if (!inserting_at_end) {
+        entry_lines.back().push_back(',');
+        const std::size_t insert_line = items[insert_idx].start_line;
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insert_line), entry_lines.begin(), entry_lines.end());
+    } else {
+        if (!items.empty()) {
+            auto& prev_end = lines[items.back().end_line];
+            auto trimmed_end = trim_copy(prev_end);
+            if (!trimmed_end.empty() && trimmed_end.back() != ',') {
+                prev_end.push_back(',');
+            }
+        }
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(sources_close), entry_lines.begin(), entry_lines.end());
+    }
+    return join_preserved(lines);
 }
 
 using SourceFlagsKey = std::tuple<bool, std::string, std::string, std::string, std::vector<std::string>, std::vector<std::string>>;
@@ -906,7 +1225,7 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
     std::size_t mod_json_index = 0;
     for (std::size_t i = 0; i < manifest.value().modules.size(); ++i) {
         const auto& m = manifest.value().modules[i];
-        if (iequals(m.spec.name, request.module)) {
+        if (module_matches(m, request.module)) {
             mod = &m;
             mod_json_index = i;
         }
@@ -1020,13 +1339,51 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
     report.existing_slices = parsed_delinks.value().slices.size();
     report.function_count = chosen.size();
 
+    // Detect if extending an adjacent existing slice (either explicitly requested via --file or auto-detected)
+    std::optional<std::size_t> extend_slice_idx;
     if (!request.source_file.empty()) {
+        const auto wanted = lower_copy(forward_slashes(request.source_file));
+        for (std::size_t i = 0; i < parsed_delinks.value().slices.size(); ++i) {
+            const auto& sl = parsed_delinks.value().slices[i];
+            if (lower_copy(forward_slashes(sl.name)) == wanted) {
+                if (sl.has_text && (sl.text_end == request.start || sl.text_start == end_addr)) {
+                    extend_slice_idx = i;
+                    break;
+                }
+                return Error{fmt::format("existing slice {} [0x{:08X}, 0x{:08X}) is not contiguous with [0x{:08X}, 0x{:08X})",
+                                         sl.name, sl.text_start, sl.text_end, request.start, end_addr)};
+            }
+        }
         report.source_file = forward_slashes(request.source_file);
-    } else if (!image.value().is_overlay && !iequals(mod->spec.name, "slus")) {
-        report.source_file = fmt::format("src/exe/{}/{}_{:08X}.c", mod->spec.name, mod->spec.name, request.start);
     } else {
-        report.source_file = fmt::format("src/{}/{}_{:08X}.c", mod->spec.name, mod->spec.name, request.start);
+        if (!request.no_extend && request.optimize.empty() && request.small_data.empty()) {
+            // Prefer extending the preceding adjacent slice (sl.text_end == request.start), then following (sl.text_start == end_addr)
+            for (std::size_t i = 0; i < parsed_delinks.value().slices.size(); ++i) {
+                const auto& sl = parsed_delinks.value().slices[i];
+                if (sl.has_text && sl.text_end == request.start) {
+                    extend_slice_idx = i;
+                    break;
+                }
+            }
+            if (!extend_slice_idx) {
+                for (std::size_t i = 0; i < parsed_delinks.value().slices.size(); ++i) {
+                    const auto& sl = parsed_delinks.value().slices[i];
+                    if (sl.has_text && sl.text_start == end_addr) {
+                        extend_slice_idx = i;
+                        break;
+                    }
+                }
+            }
+        }
+        if (extend_slice_idx) {
+            report.source_file = parsed_delinks.value().slices[*extend_slice_idx].name;
+        } else if (!image.value().is_overlay && !iequals(mod->spec.name, "slus")) {
+            report.source_file = fmt::format("src/exe/{}/{}_{:08X}.c", mod->spec.name, mod->spec.name, request.start);
+        } else {
+            report.source_file = fmt::format("src/{}/{}_{:08X}.c", mod->spec.name, mod->spec.name, request.start);
+        }
     }
+    report.extended_existing = extend_slice_idx.has_value();
 
     for (const auto& f : chosen) {
         if (existing_syms.find(f.addr) == existing_syms.end()) {
@@ -1086,33 +1443,53 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
         return report;
     }
 
-    DelinkSlice added;
-    added.name = report.source_file;
-    added.has_text = true;
-    added.text_start = request.start;
-    added.text_end = end_addr;
-    added.secs.push_back(SectionSpan{".text", request.start, end_addr,
-                                     fmt::format("    .text start:0x{:08X} end:0x{:08X}", request.start, end_addr)});
-    parsed_delinks.value().slices.push_back(std::move(added));
+    if (extend_slice_idx) {
+        auto& sl = parsed_delinks.value().slices[*extend_slice_idx];
+        sl.text_start = std::min(sl.text_start, request.start);
+        sl.text_end = std::max(sl.text_end, end_addr);
+        bool updated_span = false;
+        for (auto& sp : sl.secs) {
+            if (sp.name == ".text") {
+                sp.start = sl.text_start;
+                sp.end = sl.text_end;
+                sp.raw_line = fmt::format("    .text start:0x{:08X} end:0x{:08X}", sp.start, sp.end);
+                updated_span = true;
+                break;
+            }
+        }
+        if (!updated_span) {
+            sl.secs.push_back(SectionSpan{".text", sl.text_start, sl.text_end,
+                                          fmt::format("    .text start:0x{:08X} end:0x{:08X}", sl.text_start, sl.text_end)});
+        }
+    } else {
+        DelinkSlice added;
+        added.name = report.source_file;
+        added.has_text = true;
+        added.text_start = request.start;
+        added.text_end = end_addr;
+        added.secs.push_back(SectionSpan{".text", request.start, end_addr,
+                                         fmt::format("    .text start:0x{:08X} end:0x{:08X}", request.start, end_addr)});
+        parsed_delinks.value().slices.push_back(std::move(added));
+    }
     std::stable_sort(parsed_delinks.value().slices.begin(), parsed_delinks.value().slices.end(),
                      [](const DelinkSlice& a, const DelinkSlice& b) { return a.text_start < b.text_start; });
 
     if (const auto r = write_text(mod->spec.delinks, render_delinks(parsed_delinks.value())); !r) {
         return r.error();
     }
-    if (const auto r = append_lines_to_file(mod->spec.symbols, report.added_symbols); !r) {
+    if (const auto r = insert_sorted_lines_by_addr(mod->spec.symbols, report.added_symbols, false); !r) {
         return r.error();
     }
     if (slus_mod != nullptr && !report.added_cross_symbols.empty()) {
-        if (const auto r = append_lines_to_file(slus_mod->spec.symbols, report.added_cross_symbols); !r) {
+        if (const auto r = insert_sorted_lines_by_addr(slus_mod->spec.symbols, report.added_cross_symbols, false); !r) {
             return r.error();
         }
     }
-    if (const auto r = append_lines_to_file(mod->spec.relocs, report.added_relocs); !r) {
+    if (const auto r = insert_sorted_lines_by_addr(mod->spec.relocs, report.added_relocs, true); !r) {
         return r.error();
     }
 
-    // Update build.json sources
+    // Update build.json sources surgically (preserving original formatting & key order)
     auto& sources_json = manifest_json.at("modules").at(mod_json_index)["sources"];
     if (!sources_json.is_array()) {
         sources_json = Json::array();
@@ -1127,21 +1504,29 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
         }
     }
     if (!already) {
-        if (!request.optimize.empty() || !request.small_data.empty()) {
-            Json obj = Json::object();
-            obj["file"] = report.source_file;
-            if (!request.optimize.empty()) {
-                obj["optimize"] = request.optimize;
+        if (const auto surgical = insert_source_into_manifest_text(
+                manifest_text.value(), mod->spec.name, report.source_file, request.optimize, request.small_data,
+                request.start, parsed_delinks.value())) {
+            if (const auto r = write_text(request.manifest, surgical.value()); !r) {
+                return r.error();
             }
-            if (!request.small_data.empty()) {
-                obj["small_data"] = request.small_data;
-            }
-            sources_json.push_back(std::move(obj));
         } else {
-            sources_json.push_back(report.source_file);
-        }
-        if (const auto r = write_text(request.manifest, manifest_json.dump(2) + "\n"); !r) {
-            return r.error();
+            if (!request.optimize.empty() || !request.small_data.empty()) {
+                Json obj = Json::object();
+                obj["file"] = report.source_file;
+                if (!request.optimize.empty()) {
+                    obj["optimize"] = request.optimize;
+                }
+                if (!request.small_data.empty()) {
+                    obj["small_data"] = request.small_data;
+                }
+                sources_json.push_back(std::move(obj));
+            } else {
+                sources_json.push_back(report.source_file);
+            }
+            if (const auto r = write_text(request.manifest, manifest_json.dump(2) + "\n"); !r) {
+                return r.error();
+            }
         }
     }
 
@@ -1379,6 +1764,907 @@ Result<MergeSlicesReport> merge_slices(const MergeSlicesRequest& request) {
         report.modules.push_back(std::move(summary));
     }
 
+    return report;
+}
+
+namespace {
+
+bool is_ident_start(char ch) {
+    const auto c = static_cast<unsigned char>(ch);
+    return std::isalpha(c) != 0 || ch == '_';
+}
+
+bool is_ident_char(char ch) {
+    const auto c = static_cast<unsigned char>(ch);
+    return std::isalnum(c) != 0 || ch == '_';
+}
+
+bool contains_whole_ident(std::string_view text, std::string_view ident) {
+    if (ident.empty() || text.size() < ident.size()) {
+        return false;
+    }
+    std::size_t pos = 0;
+    while ((pos = text.find(ident, pos)) != std::string_view::npos) {
+        const bool left_ok = pos == 0 || !is_ident_char(text[pos - 1U]);
+        const bool right_ok = pos + ident.size() >= text.size() || !is_ident_char(text[pos + ident.size()]);
+        if (left_ok && right_ok) {
+            return true;
+        }
+        pos += ident.size();
+    }
+    return false;
+}
+
+std::vector<std::string> extract_compact_disasm(const std::filesystem::path& text_s_path, std::uint32_t start,
+                                                std::uint32_t end) {
+    std::vector<std::string> out;
+    const auto text = read_text(text_s_path);
+    if (!text) {
+        return out;
+    }
+    std::string pending_label;
+    for (const auto& line : split_lines(text.value())) {
+        const auto trimmed = trim_copy(line);
+        if (trimmed.empty()) {
+            continue;
+        }
+        // Label line like "func_80066E18:" or ".L80066E40:"
+        if (trimmed.back() == ':' && trimmed.find(' ') == std::string::npos && trimmed.find('\t') == std::string::npos) {
+            pending_label = trimmed;
+            continue;
+        }
+        // Instruction line: "/* <off> <vaddr> <word> */  <insn>"
+        const auto c_start = line.find("/*");
+        const auto c_end = c_start != std::string::npos ? line.find("*/", c_start + 2U) : std::string::npos;
+        if (c_start != std::string::npos && c_end != std::string::npos) {
+            std::istringstream iss(line.substr(c_start + 2U, c_end - c_start - 2U));
+            std::string off_tok;
+            std::string addr_tok;
+            if (iss >> off_tok >> addr_tok) {
+                try {
+                    const auto vaddr = static_cast<std::uint32_t>(std::stoul(addr_tok, nullptr, 16));
+                    if (vaddr >= end && !out.empty()) {
+                        break;
+                    }
+                    if (vaddr >= start && vaddr < end) {
+                        if (!pending_label.empty()) {
+                            out.push_back(pending_label);
+                            pending_label.clear();
+                        }
+                        auto insn = trim_copy(line.substr(c_end + 2U));
+                        const auto hash_pos = insn.find('#');
+                        if (hash_pos != std::string::npos) {
+                            insn = trim_copy(insn.substr(0, hash_pos));
+                        }
+                        out.push_back(fmt::format("{:08X}: {}", vaddr, insn));
+                    } else {
+                        pending_label.clear();
+                    }
+                } catch (...) {
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::optional<std::string> load_hexrays_for_function(const std::filesystem::path& root, const std::string& mod_name,
+                                                     const FunctionEntry& fn, const std::string& resolved_name) {
+    const auto dir = root / "build" / "ida" / "decompiled" / path_from_utf8(lower_copy(mod_name));
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        return std::nullopt;
+    }
+    std::vector<std::filesystem::path> candidates;
+    if (!resolved_name.empty()) {
+        candidates.push_back(dir / path_from_utf8(resolved_name + ".c"));
+    }
+    if (!fn.name.empty() && fn.name != resolved_name) {
+        candidates.push_back(dir / path_from_utf8(fn.name + ".c"));
+    }
+    candidates.push_back(dir / path_from_utf8(fmt::format("func_{:08X}.c", fn.addr)));
+    candidates.push_back(dir / path_from_utf8(fmt::format("sub_{:08X}.c", fn.addr)));
+    candidates.push_back(dir / path_from_utf8(fmt::format("0x{:08x}.c", fn.addr)));
+    auto normalize_lf = [](std::string s) {
+        s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+        return trim_copy(s);
+    };
+    for (const auto& p : candidates) {
+        if (std::filesystem::is_regular_file(p, ec)) {
+            if (const auto txt = read_text(p)) {
+                return normalize_lf(txt.value());
+            }
+        }
+    }
+    // Fall back to xrefs.json address lookup if symbol was renamed in IDA
+    const auto xrefs_path = dir / "xrefs.json";
+    if (std::filesystem::is_regular_file(xrefs_path, ec)) {
+        if (const auto raw = read_text(xrefs_path)) {
+            try {
+                const auto j = Json::parse(raw.value());
+                const auto addr_key_hi = fmt::format("0x{:08X}", fn.addr);
+                const auto addr_key_lo = fmt::format("0x{:08x}", fn.addr);
+                auto lookup_obj = [&](const Json& container) -> std::optional<std::string> {
+                    if (!container.is_object()) {
+                        return std::nullopt;
+                    }
+                    for (const auto& [k, v] : container.items()) {
+                        if (!v.is_object()) {
+                            continue;
+                        }
+                        const auto a = v.value("addr", std::string{});
+                        if (iequals(a, addr_key_hi) || iequals(a, addr_key_lo) ||
+                            (v.contains("addr") && v["addr"].is_number_unsigned() && v["addr"].get<std::uint32_t>() == fn.addr)) {
+                            const auto p = dir / path_from_utf8(k + ".c");
+                            if (std::filesystem::is_regular_file(p, ec)) {
+                                if (const auto txt = read_text(p)) {
+                                    return trim_copy(txt.value());
+                                }
+                            }
+                        }
+                    }
+                    return std::nullopt;
+                };
+                if (j.contains("functions")) {
+                    if (const auto hit = lookup_obj(j["functions"])) {
+                        return hit;
+                    }
+                } else if (const auto hit = lookup_obj(j)) {
+                    return hit;
+                }
+            } catch (...) {
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<std::pair<std::string, std::string>> load_project_headers(const std::filesystem::path& root,
+                                                                      const std::string& mod_name) {
+    std::vector<std::filesystem::path> paths;
+    const auto inc_dir = root / "include";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(inc_dir, ec)) {
+        return {};
+    }
+    auto add_priority = [&](const std::string& rel) {
+        const auto p = inc_dir / path_from_utf8(rel);
+        if (std::filesystem::is_regular_file(p, ec)) {
+            paths.push_back(p);
+        }
+    };
+    add_priority(lower_copy(mod_name) + ".h");
+    add_priority("common.h");
+    add_priority("slus.h");
+    add_priority("ram.h");
+
+    std::vector<std::filesystem::path> rest;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(inc_dir, ec)) {
+        if (ec || !entry.is_regular_file(ec)) {
+            continue;
+        }
+        if (lower_copy(path_to_utf8(entry.path().extension())) != ".h") {
+            continue;
+        }
+        if (std::find(paths.begin(), paths.end(), entry.path()) == paths.end()) {
+            rest.push_back(entry.path());
+        }
+    }
+    std::sort(rest.begin(), rest.end());
+    paths.insert(paths.end(), rest.begin(), rest.end());
+
+    std::vector<std::pair<std::string, std::string>> out;
+    out.reserve(paths.size());
+    for (const auto& p : paths) {
+        if (const auto txt = read_text(p)) {
+            out.emplace_back(relative_source_display(root, p), std::move(txt.value()));
+        }
+    }
+    return out;
+}
+
+std::set<std::string> extract_candidate_type_names(std::string_view code) {
+    static const std::set<std::string_view> ignored = {
+        "void",     "char",    "short",   "int",      "long",     "signed",   "unsigned", "float",  "double",
+        "const",    "volatile","extern",  "static",   "register", "auto",     "typedef",  "struct", "union",
+        "enum",     "return",  "sizeof",  "u_char",   "u_short",  "u_int",    "u_long",   "s8",     "u8",
+        "s16",      "u16",     "s32",     "u32",      "NULL",     "int8_t",   "uint8_t",  "int16_t","uint16_t",
+        "int32_t",  "uint32_t","size_t",
+    };
+    std::set<std::string> types;
+    std::size_t i = 0;
+    while (i < code.size()) {
+        // Skip comments
+        if (i + 1U < code.size() && code[i] == '/' && code[i + 1U] == '*') {
+            const auto end = code.find("*/", i + 2U);
+            i = end == std::string_view::npos ? code.size() : end + 2U;
+            continue;
+        }
+        if (i + 1U < code.size() && code[i] == '/' && code[i + 1U] == '/') {
+            const auto end = code.find('\n', i + 2U);
+            i = end == std::string_view::npos ? code.size() : end + 1U;
+            continue;
+        }
+        if (!is_ident_start(code[i])) {
+            ++i;
+            continue;
+        }
+        const std::size_t start = i;
+        while (i < code.size() && is_ident_char(code[i])) {
+            ++i;
+        }
+        const std::string_view tok = code.substr(start, i - start);
+        if (tok.size() < 2U || ignored.count(tok) != 0U) {
+            continue;
+        }
+        // Heuristic: type identifiers in declarations are typically PascalCase, end in _t, or follow struct/enum/union
+        const bool pascal = std::isupper(static_cast<unsigned char>(tok[0])) != 0 &&
+                            std::any_of(tok.begin() + 1, tok.end(), [](char c) { return std::islower(static_cast<unsigned char>(c)) != 0; });
+        const bool is_t = tok.size() > 2U && tok.substr(tok.size() - 2U) == "_t";
+        if (pascal || is_t) {
+            types.emplace(tok);
+        }
+    }
+    return types;
+}
+
+std::optional<std::string> find_type_definition_in_headers(const std::vector<std::pair<std::string, std::string>>& headers,
+                                                           const std::string& type_name, std::string& out_header) {
+    for (const auto& [hpath, content] : headers) {
+        if (!contains_whole_ident(content, type_name)) {
+            continue;
+        }
+        const auto lines = split_lines(content);
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            const auto trimmed = trim_copy(lines[i]);
+            const bool is_typedef_block = trimmed.rfind("typedef struct", 0) == 0 || trimmed.rfind("typedef enum", 0) == 0 ||
+                                          trimmed.rfind("typedef union", 0) == 0;
+            const bool is_named_block =
+                (trimmed.rfind("struct ", 0) == 0 || trimmed.rfind("enum ", 0) == 0 || trimmed.rfind("union ", 0) == 0) &&
+                contains_whole_ident(trimmed, type_name) && trimmed.find('{') != std::string::npos;
+            const bool is_simple_typedef =
+                trimmed.rfind("typedef ", 0) == 0 && !is_typedef_block && contains_whole_ident(trimmed, type_name) &&
+                trimmed.find(';') != std::string::npos;
+
+            if (is_simple_typedef) {
+                out_header = hpath;
+                return trimmed;
+            }
+            if (!is_typedef_block && !is_named_block) {
+                continue;
+            }
+            // Collect brace-balanced block up to closing ';'
+            int depth = 0;
+            bool saw_brace = false;
+            std::size_t end_line = i;
+            for (std::size_t j = i; j < lines.size() && j < i + 160U; ++j) {
+                for (char ch : lines[j]) {
+                    if (ch == '{') {
+                        ++depth;
+                        saw_brace = true;
+                    } else if (ch == '}') {
+                        --depth;
+                    }
+                }
+                end_line = j;
+                if (saw_brace && depth <= 0 && lines[j].find(';') != std::string::npos) {
+                    break;
+                }
+                if (!saw_brace && lines[j].find(';') != std::string::npos) {
+                    break;
+                }
+            }
+            if (!saw_brace || depth > 0) {
+                continue;
+            }
+            const bool match_head = contains_whole_ident(lines[i], type_name);
+            const bool match_tail = contains_whole_ident(lines[end_line], type_name);
+            if (!match_head && !match_tail) {
+                continue;
+            }
+            std::vector<std::string> block(lines.begin() + static_cast<std::ptrdiff_t>(i),
+                                           lines.begin() + static_cast<std::ptrdiff_t>(end_line + 1U));
+            out_header = hpath;
+            return join_lines(block);
+        }
+    }
+    return std::nullopt;
+}
+
+std::string decode_binary_data_snippet(const LoadedModuleImage& image,
+                                       const std::map<std::string, std::pair<std::uint32_t, std::uint32_t>>& sections,
+                                       std::uint32_t addr) {
+    if (addr < image.base) {
+        return {};
+    }
+    const auto off = static_cast<std::size_t>(addr - image.base);
+    if (off >= image.bytes.size()) {
+        return {};
+    }
+    auto in_section = [&](const char* name) {
+        const auto it = sections.find(name);
+        return it != sections.end() && addr >= it->second.first && addr < it->second.second;
+    };
+    if (!in_section(".rodata") && !in_section(".data") && !in_section(".sdata")) {
+        return {};
+    }
+
+    auto read_u32_le = [&](std::size_t o) -> std::uint32_t {
+        return static_cast<std::uint32_t>(image.bytes[o]) | (static_cast<std::uint32_t>(image.bytes[o + 1U]) << 8U) |
+               (static_cast<std::uint32_t>(image.bytes[o + 2U]) << 16U) |
+               (static_cast<std::uint32_t>(image.bytes[o + 3U]) << 24U);
+    };
+
+    // Detect jump table: 3+ consecutive 4-byte aligned pointers into .text
+    const auto text_it = sections.find(".text");
+    if ((addr & 3U) == 0U && text_it != sections.end() && off + 12U <= image.bytes.size()) {
+        std::vector<std::uint32_t> targets;
+        for (std::size_t k = 0; k < 24U && off + (k + 1U) * 4U <= image.bytes.size(); ++k) {
+            const auto w = read_u32_le(off + k * 4U);
+            if ((w & 3U) == 0U && w >= text_it->second.first && w < text_it->second.second) {
+                targets.push_back(w);
+            } else {
+                break;
+            }
+        }
+        if (targets.size() >= 3U) {
+            std::string s = fmt::format("jump table ({}+ entries): ", targets.size());
+            for (std::size_t k = 0; k < std::min<std::size_t>(targets.size(), 8U); ++k) {
+                if (k > 0U) {
+                    s += ", ";
+                }
+                s += fmt::format("0x{:08X}", targets[k]);
+            }
+            if (targets.size() > 8U) {
+                s += ", ...";
+            }
+            return s;
+        }
+    }
+
+    // Detect printable ASCII C string (>= 3 chars before NUL)
+    std::string str;
+    bool terminated = false;
+    for (std::size_t k = 0; k < 64U && off + k < image.bytes.size(); ++k) {
+        const auto b = image.bytes[off + k];
+        if (b == 0U) {
+            terminated = true;
+            break;
+        }
+        if (b == '\n') {
+            str += "\\n";
+        } else if (b == '\r') {
+            str += "\\r";
+        } else if (b == '\t') {
+            str += "\\t";
+        } else if (b >= 0x20U && b <= 0x7EU) {
+            str.push_back(static_cast<char>(b));
+        } else {
+            str.clear();
+            break;
+        }
+    }
+    if (terminated && str.size() >= 3U) {
+        return "str \"" + str + "\"";
+    }
+
+    // Otherwise emit up to 4 raw 32-bit hex words (skip all-zero buffers)
+    if ((addr & 3U) == 0U && off + 4U <= image.bytes.size()) {
+        std::vector<std::uint32_t> words;
+        bool any_nonzero = false;
+        for (std::size_t k = 0; k < 4U && off + (k + 1U) * 4U <= image.bytes.size(); ++k) {
+            const auto w = read_u32_le(off + k * 4U);
+            if (w != 0U) {
+                any_nonzero = true;
+            }
+            words.push_back(w);
+        }
+        if (any_nonzero) {
+            std::string s = "words:";
+            for (const auto w : words) {
+                s += fmt::format(" 0x{:08X}", w);
+            }
+            return s;
+        }
+    }
+    return {};
+}
+
+std::map<std::string, std::vector<std::string>> find_callee_callsites(const std::filesystem::path& root,
+                                                                      const std::string& mod_name,
+                                                                      const std::set<std::string>& untyped_callees) {
+    std::map<std::string, std::vector<std::string>> out;
+    if (untyped_callees.empty()) {
+        return out;
+    }
+    const auto src_dir = root / "src";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(src_dir, ec)) {
+        return out;
+    }
+    std::vector<std::filesystem::path> files;
+    const auto mod_src = src_dir / path_from_utf8(lower_copy(mod_name));
+    if (std::filesystem::is_directory(mod_src, ec)) {
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(mod_src, ec)) {
+            if (!ec && entry.is_regular_file(ec) && lower_copy(path_to_utf8(entry.path().extension())) == ".c") {
+                files.push_back(entry.path());
+            }
+        }
+    }
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(src_dir, ec)) {
+        if (!ec && entry.is_regular_file(ec) && lower_copy(path_to_utf8(entry.path().extension())) == ".c") {
+            if (std::find(files.begin(), files.end(), entry.path()) == files.end()) {
+                files.push_back(entry.path());
+            }
+        }
+    }
+
+    std::set<std::string> remaining = untyped_callees;
+    for (const auto& p : files) {
+        if (remaining.empty()) {
+            break;
+        }
+        const auto txt = read_text(p);
+        if (!txt) {
+            continue;
+        }
+        std::vector<std::string> hits;
+        for (const auto& name : remaining) {
+            if (txt.value().find(name + "(") != std::string::npos) {
+                hits.push_back(name);
+            }
+        }
+        if (hits.empty()) {
+            continue;
+        }
+        const auto rel = relative_source_display(root, p);
+        const auto lines = split_lines(txt.value());
+        for (std::size_t idx = 0; idx < lines.size(); ++idx) {
+            for (const auto& name : hits) {
+                auto& bucket = out[name];
+                if (bucket.size() >= 2U) {
+                    continue;
+                }
+                const auto pos = lines[idx].find(name + "(");
+                if (pos != std::string::npos && (pos == 0U || !is_ident_char(lines[idx][pos - 1U]))) {
+                    bucket.push_back(fmt::format("{}:{}: {}", rel, idx + 1U, trim_copy(lines[idx])));
+                    if (bucket.size() >= 2U) {
+                        remaining.erase(name);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+Result<FunctionContextReport> build_function_context(const FunctionContextRequest& request) {
+    if (request.manifest.empty() || request.module.empty()) {
+        return Error{"exe context needs a build manifest and --module"};
+    }
+    auto manifest = load_build_manifest(request.manifest);
+    if (!manifest) {
+        return manifest.error();
+    }
+
+    const BuildModule* mod = nullptr;
+    const BuildModule* slus_mod = nullptr;
+    for (const auto& m : manifest.value().modules) {
+        if (module_matches(m, request.module)) {
+            mod = &m;
+        }
+        if (iequals(m.spec.name, "slus")) {
+            slus_mod = &m;
+        }
+    }
+    if (mod == nullptr) {
+        return Error{"unknown module '" + request.module + "'"};
+    }
+
+    const auto root = request.manifest.parent_path().empty() ? std::filesystem::path(".") : request.manifest.parent_path();
+    auto fn_path = request.functions_file;
+    if (fn_path.empty()) {
+        fn_path = root / "asm" / mod->spec.binary.filename() / "functions.txt";
+    }
+    const auto funcs = load_functions_file(fn_path);
+    if (!funcs) {
+        return funcs.error();
+    }
+
+    std::vector<FunctionEntry> chosen;
+    std::uint32_t end_addr = 0;
+    const std::size_t effective_count = (!request.end.has_value() && request.count == 0U) ? 1U : request.count;
+    if (effective_count > 0U) {
+        std::optional<std::size_t> start_idx;
+        for (std::size_t i = 0; i < funcs.value().size(); ++i) {
+            if (funcs.value()[i].addr == request.start) {
+                start_idx = i;
+                break;
+            }
+        }
+        if (!start_idx) {
+            return Error{fmt::format("0x{:08X} is not a function start in {}", request.start, path_to_utf8(fn_path))};
+        }
+        const auto stop = std::min(funcs.value().size(), start_idx.value() + effective_count);
+        for (std::size_t i = start_idx.value(); i < stop; ++i) {
+            chosen.push_back(funcs.value()[i]);
+        }
+        end_addr = chosen.back().addr + chosen.back().size;
+    } else {
+        end_addr = request.end.value();
+        if (end_addr <= request.start) {
+            return Error{"--end must be greater than --start"};
+        }
+        for (const auto& f : funcs.value()) {
+            if (f.addr >= request.start && f.addr + f.size <= end_addr) {
+                chosen.push_back(f);
+            }
+        }
+        if (chosen.empty()) {
+            return Error{fmt::format("no functions found inside [0x{:08X}, 0x{:08X})", request.start, end_addr)};
+        }
+    }
+
+    auto parsed_delinks = parse_delinks_file(mod->spec.delinks);
+    if (!parsed_delinks) {
+        return parsed_delinks.error();
+    }
+    std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> slus_sections;
+    if (slus_mod != nullptr && slus_mod != mod) {
+        if (const auto slus_dl = parse_delinks_file(slus_mod->spec.delinks)) {
+            slus_sections = slus_dl.value().sections;
+        }
+    }
+
+    auto image = load_module_image(mod->spec);
+    if (!image) {
+        return image.error();
+    }
+
+    const auto mod_syms = parse_symbol_addrs(mod->spec.symbols);
+    const auto slus_syms = (slus_mod != nullptr && slus_mod != mod) ? parse_symbol_addrs(slus_mod->spec.symbols)
+                                                                    : std::map<std::uint32_t, std::string>{};
+
+    std::map<std::uint32_t, std::string> all_syms = slus_syms;
+    for (const auto& [addr, name] : mod_syms) {
+        all_syms[addr] = name;
+    }
+
+    std::map<std::uint32_t, FunctionEntry> fn_by_addr;
+    for (const auto& f : funcs.value()) {
+        fn_by_addr[f.addr] = f;
+    }
+    std::map<std::uint32_t, FunctionEntry> slus_fn_by_addr;
+    if (image.value().is_overlay && slus_mod != nullptr) {
+        if (const auto slus_fns = load_functions_file(root / "asm" / slus_mod->spec.binary.filename() / "functions.txt")) {
+            for (const auto& f : slus_fns.value()) {
+                slus_fn_by_addr[f.addr] = f;
+            }
+        }
+    }
+
+    std::vector<ScannedReloc> scanned_relocs;
+    std::set<std::pair<std::uint32_t, std::string>> scanned_targets;
+    scan_mips_relocs(image.value(), request.start, end_addr, mod->spec.name, parsed_delinks.value().sections,
+                     slus_sections, slus_mod != nullptr ? slus_mod->spec.name : std::string{}, scanned_relocs,
+                     scanned_targets);
+
+    // Also scan for hardware/fixed RAM addresses (0x1F80xxxx, 0x801Fxxxx) via lui+lo/ori pairs
+    std::set<std::uint32_t> extra_ram_addrs;
+    {
+        std::map<std::uint32_t, std::uint32_t> lui_hi;
+        for (std::uint32_t pc = request.start; pc + 4U <= end_addr; pc += 4U) {
+            if (pc < image.value().base) {
+                continue;
+            }
+            const auto off = static_cast<std::size_t>(pc - image.value().base);
+            if (off + 4U > image.value().bytes.size()) {
+                continue;
+            }
+            const auto word = static_cast<std::uint32_t>(image.value().bytes[off]) |
+                              (static_cast<std::uint32_t>(image.value().bytes[off + 1U]) << 8U) |
+                              (static_cast<std::uint32_t>(image.value().bytes[off + 2U]) << 16U) |
+                              (static_cast<std::uint32_t>(image.value().bytes[off + 3U]) << 24U);
+            const auto op = (word >> 26U) & 0x3FU;
+            const auto rs = (word >> 21U) & 0x1FU;
+            const auto rt = (word >> 16U) & 0x1FU;
+            const auto imm = word & 0xFFFFU;
+            if (op == 15U) {
+                lui_hi[rt] = imm;
+                continue;
+            }
+            const bool is_mem_addiu = (op == 9U) || (op >= 32U && op <= 37U) || (op >= 40U && op <= 43U);
+            const bool is_ori = (op == 13U);
+            if ((is_mem_addiu || is_ori) && lui_hi.count(rs) != 0U) {
+                const auto hi = lui_hi[rs] << 16U;
+                const auto target = is_ori ? (hi | imm) : static_cast<std::uint32_t>(static_cast<std::int64_t>(hi) + sign_extend_16(imm));
+                if ((target >= 0x1F800000U && target < 0x1F810000U) || (target >= 0x801F0000U && target < 0x80200000U)) {
+                    extra_ram_addrs.insert(target);
+                }
+            }
+        }
+    }
+
+    // Check slice status & target file
+    std::string target_c_file;
+    std::string slice_status;
+    for (const auto& sl : parsed_delinks.value().slices) {
+        if (!sl.has_text) {
+            continue;
+        }
+        if (request.start >= sl.text_start && end_addr <= sl.text_end) {
+            target_c_file = sl.name;
+            slice_status = fmt::format("already sliced in `{}` [0x{:08X}, 0x{:08X})", sl.name, sl.text_start, sl.text_end);
+            break;
+        }
+        if (sl.text_end == request.start || sl.text_start == end_addr) {
+            target_c_file = sl.name;
+            slice_status = fmt::format("adjacent to `{}` [0x{:08X}, 0x{:08X}) (extend via `psd exe slice`)", sl.name,
+                                       sl.text_start, sl.text_end);
+        }
+    }
+    if (slice_status.empty()) {
+        const auto expected = (!image.value().is_overlay && !iequals(mod->spec.name, "slus"))
+                                  ? fmt::format("src/exe/{}/{}_{:08X}.c", mod->spec.name, mod->spec.name, request.start)
+                                  : fmt::format("src/{}/{}_{:08X}.c", mod->spec.name, mod->spec.name, request.start);
+        slice_status = fmt::format("new slice `{}`", expected);
+    }
+
+    std::ostringstream md;
+    md << fmt::format("## Context: {} [0x{:08X}, 0x{:08X}) ({} bytes, {} func{})\n\n", mod->spec.name, request.start,
+                      end_addr, end_addr - request.start, chosen.size(), chosen.size() == 1U ? "" : "s");
+    md << "- **Slice:** " << slice_status << "\n";
+    md << "- **Functions:** ";
+    for (std::size_t i = 0; i < chosen.size(); ++i) {
+        if (i > 0U) {
+            md << ", ";
+        }
+        const auto sym = all_syms.count(chosen[i].addr) != 0U ? all_syms[chosen[i].addr] : chosen[i].name;
+        md << fmt::format("`{}` (0x{:08X}, 0x{:X}B)", sym, chosen[i].addr, chosen[i].size);
+    }
+    md << "\n";
+
+    // Existing file snippet if already sliced or adjacent
+    if (!target_c_file.empty()) {
+        const auto c_path = root / path_from_utf8(target_c_file);
+        if (const auto txt = read_text(c_path)) {
+            const auto lines = split_lines(txt.value());
+            if (!lines.empty()) {
+                md << "\n### Existing `" << target_c_file << "` (" << lines.size() << " lines)\n```c\n";
+                if (lines.size() <= 45U) {
+                    md << join_lines(lines);
+                } else {
+                    for (std::size_t i = 0; i < 20U; ++i) {
+                        md << lines[i] << "\n";
+                    }
+                    md << fmt::format("/* ... {} lines omitted ... */\n", lines.size() - 40U);
+                    for (std::size_t i = lines.size() - 20U; i < lines.size(); ++i) {
+                        md << lines[i] << "\n";
+                    }
+                }
+                md << "```\n";
+            }
+        }
+    }
+
+    // Compact MIPS disassembly
+    const auto text_s_path = root / "asm" / mod->spec.binary.filename() / "text.s";
+    const auto disasm_lines = extract_compact_disasm(text_s_path, request.start, end_addr);
+    if (!disasm_lines.empty()) {
+        md << "\n### MIPS Disassembly\n```asm\n";
+        md << join_lines(disasm_lines);
+        md << "```\n";
+    }
+
+    // Offline Hex-Rays C
+    if (request.include_hexrays) {
+        for (const auto& f : chosen) {
+            const auto sym = all_syms.count(f.addr) != 0U ? all_syms[f.addr] : f.name;
+            if (const auto hr = load_hexrays_for_function(root, mod->spec.name, f, sym)) {
+                md << fmt::format("\n### Hex-Rays ({} @ 0x{:08X})\n```c\n{}\n```\n", sym, f.addr, *hr);
+            }
+        }
+    }
+
+    // Resolve referenced symbols, interior offsets, headers, structs, callees, and data snippets
+    const auto text_it = parsed_delinks.value().sections.find(".text");
+    const std::uint32_t mod_text_lo = text_it != parsed_delinks.value().sections.end() ? text_it->second.first : 0U;
+    const std::uint32_t mod_text_hi = text_it != parsed_delinks.value().sections.end() ? text_it->second.second : 0U;
+    const auto slus_text_it = slus_sections.find(".text");
+    const std::uint32_t slus_text_lo = slus_text_it != slus_sections.end() ? slus_text_it->second.first : 0U;
+    const std::uint32_t slus_text_hi = slus_text_it != slus_sections.end() ? slus_text_it->second.second : 0U;
+
+    std::set<std::string> wanted_symbols;
+    std::set<std::string> referenced_callees;
+    std::vector<std::string> ref_rows;
+    std::vector<std::string> data_rows;
+
+    for (const auto& f : chosen) {
+        const auto sym = all_syms.count(f.addr) != 0U ? all_syms[f.addr] : f.name;
+        wanted_symbols.insert(sym);
+    }
+
+    auto resolve_symbol_or_interior = [&](std::uint32_t addr, const std::string& tmod) -> std::pair<std::string, std::string> {
+        const auto& sym_map = (slus_mod != nullptr && tmod == slus_mod->spec.name) ? slus_syms : mod_syms;
+        if (const auto it = sym_map.find(addr); it != sym_map.end()) {
+            return {it->second, it->second};
+        }
+        const auto& f_map = (slus_mod != nullptr && tmod == slus_mod->spec.name) ? slus_fn_by_addr : fn_by_addr;
+        if (const auto fit = f_map.find(addr); fit != f_map.end()) {
+            return {fit->second.name, fit->second.name};
+        }
+        // Interior data/bss offset lookup: nearest preceding non-text symbol within 0x1000 bytes
+        const bool is_text = (tmod == mod->spec.name && addr >= mod_text_lo && addr < mod_text_hi) ||
+                             (slus_mod != nullptr && tmod == slus_mod->spec.name && addr >= slus_text_lo && addr < slus_text_hi);
+        if (!is_text && !sym_map.empty()) {
+            auto ub = sym_map.upper_bound(addr);
+            if (ub != sym_map.begin()) {
+                --ub;
+                if (addr > ub->first && (addr - ub->first) < 0x1000U) {
+                    return {ub->second, fmt::format("{} + 0x{:X}", ub->second, addr - ub->first)};
+                }
+            }
+        }
+        const std::string fallback = is_text ? fmt::format("func_{:08X}", addr) : fmt::format("D_{:08X}", addr);
+        return {fallback, fallback};
+    };
+
+    for (const auto& [taddr, tmod] : scanned_targets) {
+        const auto [base_sym, display_sym] = resolve_symbol_or_interior(taddr, tmod);
+        wanted_symbols.insert(base_sym);
+        const bool is_fn = fn_by_addr.count(taddr) != 0U || slus_fn_by_addr.count(taddr) != 0U ||
+                           (tmod == mod->spec.name && taddr >= mod_text_lo && taddr < mod_text_hi) ||
+                           (slus_mod != nullptr && tmod == slus_mod->spec.name && taddr >= slus_text_lo && taddr < slus_text_hi);
+        if (is_fn && !(taddr >= request.start && taddr < end_addr)) {
+            referenced_callees.insert(base_sym);
+        }
+        std::string extra;
+        if (tmod == mod->spec.name && !is_fn) {
+            const auto snippet = decode_binary_data_snippet(image.value(), parsed_delinks.value().sections, taddr);
+            if (!snippet.empty()) {
+                data_rows.push_back(fmt::format("- `0x{:08X}` (`{}`): {}", taddr, display_sym, snippet));
+            }
+        }
+        ref_rows.push_back(fmt::format("- `0x{:08X}` → `{}` ({}{})", taddr, display_sym, tmod, is_fn ? ", fn" : ", data"));
+    }
+
+    // Load headers & match declarations, fixed RAM macros, and transitive structs
+    const auto headers = load_project_headers(root, mod->spec.name);
+    std::vector<std::string> matched_decls;
+    std::set<std::string> decl_dedup;
+    std::set<std::string> prototyped_callees;
+
+    for (const auto& [hpath, content] : headers) {
+        const auto lines = split_lines(content);
+        for (const auto& line : lines) {
+            const auto trimmed = trim_copy(line);
+            if (trimmed.empty() || trimmed[0] == '/' || trimmed[0] == '*') {
+                continue;
+            }
+            // Fixed RAM macros from ram.h
+            if (!extra_ram_addrs.empty() && trimmed.rfind("#define ", 0) == 0) {
+                for (const auto raddr : extra_ram_addrs) {
+                    const auto hex_hi = fmt::format("0x{:08X}", raddr);
+                    const auto hex_lo = fmt::format("0x{:08x}", raddr);
+                    if (trimmed.find(hex_hi) != std::string::npos || trimmed.find(hex_lo) != std::string::npos) {
+                        const auto entry = fmt::format("{}  /* {} */", trimmed, hpath);
+                        if (decl_dedup.insert(trimmed).second) {
+                            matched_decls.push_back(entry);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (trimmed[0] == '#') {
+                continue;
+            }
+            const bool looks_decl = trimmed.rfind("extern ", 0) == 0 ||
+                                    (trimmed.find('(') != std::string::npos && trimmed.find(';') != std::string::npos);
+            if (!looks_decl) {
+                continue;
+            }
+            for (const auto& sym : wanted_symbols) {
+                if (contains_whole_ident(trimmed, sym)) {
+                    if (referenced_callees.count(sym) != 0U && trimmed.find(sym + "(") != std::string::npos) {
+                        prototyped_callees.insert(sym);
+                    }
+                    if (decl_dedup.insert(trimmed).second) {
+                        matched_decls.push_back(fmt::format("{}  /* {} */", trimmed, hpath));
+                    }
+                }
+            }
+        }
+    }
+
+    if (!ref_rows.empty()) {
+        md << "\n### Referenced Symbols\n";
+        for (const auto& r : ref_rows) {
+            md << r << "\n";
+        }
+    }
+
+    if (!matched_decls.empty()) {
+        md << "\n### Header Declarations\n```c\n";
+        for (const auto& d : matched_decls) {
+            md << d << "\n";
+        }
+        md << "```\n";
+    }
+
+    // Transitive struct/enum extraction from matched header declarations
+    if (!matched_decls.empty() && request.max_structs > 0U) {
+        std::set<std::string> visited_types;
+        std::vector<std::string> frontier;
+        for (const auto& d : matched_decls) {
+            for (const auto& t : extract_candidate_type_names(d)) {
+                if (visited_types.insert(t).second) {
+                    frontier.push_back(t);
+                }
+            }
+        }
+        std::vector<std::pair<std::string, std::string>> resolved_types;
+        for (int depth = 0; depth < 3 && !frontier.empty() && resolved_types.size() < request.max_structs; ++depth) {
+            std::vector<std::string> next_frontier;
+            for (const auto& tname : frontier) {
+                if (resolved_types.size() >= request.max_structs) {
+                    break;
+                }
+                std::string hpath;
+                if (const auto def = find_type_definition_in_headers(headers, tname, hpath)) {
+                    resolved_types.emplace_back(hpath, *def);
+                    for (const auto& nested : extract_candidate_type_names(*def)) {
+                        if (visited_types.insert(nested).second) {
+                            next_frontier.push_back(nested);
+                        }
+                    }
+                }
+            }
+            frontier = std::move(next_frontier);
+        }
+        if (!resolved_types.empty()) {
+            md << "\n### Referenced Types\n```c\n";
+            for (const auto& [hpath, def] : resolved_types) {
+                md << "/* " << hpath << " */\n" << def;
+                if (!def.empty() && def.back() != '\n') {
+                    md << "\n";
+                }
+            }
+            md << "```\n";
+        }
+    }
+
+    // Existing call-site snippets for callees lacking a header prototype
+    std::set<std::string> untyped_callees;
+    for (const auto& c : referenced_callees) {
+        if (prototyped_callees.count(c) == 0U) {
+            untyped_callees.insert(c);
+        }
+    }
+    const auto callsites = find_callee_callsites(root, mod->spec.name, untyped_callees);
+    if (!callsites.empty()) {
+        md << "\n### Untyped Callee Call Sites\n";
+        for (const auto& [callee, lines] : callsites) {
+            for (const auto& l : lines) {
+                md << "- `" << callee << "` → `" << l << "`\n";
+            }
+        }
+    }
+
+    if (!data_rows.empty()) {
+        md << "\n### Referenced Data / Rodata\n";
+        for (const auto& r : data_rows) {
+            md << r << "\n";
+        }
+    }
+
+    FunctionContextReport report;
+    report.module_name = mod->spec.name;
+    report.start = request.start;
+    report.end = end_addr;
+    report.function_count = chosen.size();
+    report.markdown = md.str();
     return report;
 }
 

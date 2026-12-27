@@ -506,6 +506,7 @@ int main(int argc, char** argv) {
     std::string slice_optimize;
     std::string slice_small;
     bool slice_dry_run = false;
+    bool slice_no_extend = false;
     auto* slice_cmd = exe->add_subcommand("slice", "Scaffold a new contiguous C slice into config/*.txt and manifest");
     slice_cmd->add_option("-c,--manifest", slice_manifest, "Build manifest (default: build.json)");
     slice_cmd->add_option("-m,--module", slice_module, "Module name in manifest")->required();
@@ -517,6 +518,25 @@ int main(int argc, char** argv) {
     slice_cmd->add_option("--optimize", slice_optimize, "Per-source optimize override (O0, O1, O2)");
     slice_cmd->add_option("--small-data", slice_small, "Per-source small_data override (G0, G8)");
     slice_cmd->add_flag("--dry-run", slice_dry_run, "Preview changes without modifying files");
+    slice_cmd->add_flag("--no-extend", slice_no_extend, "Create a new .c file instead of extending an adjacent slice");
+
+    std::string ctx_manifest = "build.json";
+    std::string ctx_module;
+    std::string ctx_start;
+    std::string ctx_end;
+    std::size_t ctx_count = 0;
+    std::string ctx_functions;
+    std::size_t ctx_max_structs = 12;
+    bool ctx_no_hexrays = false;
+    auto* context_cmd = exe->add_subcommand("context", "Emit compact disasm, Hex-Rays, symbols, transitive structs, and data context");
+    context_cmd->add_option("-c,--manifest", ctx_manifest, "Build manifest (default: build.json)");
+    context_cmd->add_option("-m,--module", ctx_module, "Module name or binary filename in manifest")->required();
+    context_cmd->add_option("--start", ctx_start, "Function start address (hex)")->required();
+    context_cmd->add_option("--end", ctx_end, "Range end address (hex)");
+    context_cmd->add_option("--count", ctx_count, "Number of contiguous functions starting at --start (default: 1)");
+    context_cmd->add_option("--functions", ctx_functions, "Override path to functions.txt");
+    context_cmd->add_option("--max-structs", ctx_max_structs, "Max referenced struct/enum definitions to inline (default: 12)");
+    context_cmd->add_flag("--no-hexrays", ctx_no_hexrays, "Omit offline Hex-Rays pseudocode");
 
     std::string merge_manifest = "build.json";
     std::string merge_config;
@@ -1083,6 +1103,7 @@ int main(int argc, char** argv) {
             req.optimize = slice_optimize;
             req.small_data = slice_small;
             req.dry_run = slice_dry_run;
+            req.no_extend = slice_no_extend;
             const auto report = psd::scaffold_slice(req);
             if (!report) {
                 fmt::print(stderr, "{}\n", report.message());
@@ -1090,8 +1111,8 @@ int main(int argc, char** argv) {
             }
             const auto& r = report.value();
             fmt::print("Module:   {} (current slices: {})\n", r.module_name, r.existing_slices);
-            fmt::print("Slice:    {}  .text [0x{:08X}, 0x{:08X})  ({} functions)\n", r.source_file, r.start, r.end,
-                       r.function_count);
+            fmt::print("Slice:    {}  .text [0x{:08X}, 0x{:08X})  ({} functions){}\n", r.source_file, r.start, r.end,
+                       r.function_count, r.extended_existing ? "  [extended existing]" : "");
             fmt::print("New syms: {}", r.added_symbols.size());
             if (!r.added_cross_symbols.empty()) {
                 fmt::print(" (+{} cross-module)", r.added_cross_symbols.size());
@@ -1109,6 +1130,38 @@ int main(int argc, char** argv) {
             if (r.wrote_stub) {
                 fmt::print("Wrote stub: {}\n", r.source_file);
             }
+            return 0;
+        }
+        if (context_cmd->parsed()) {
+            const auto start_val = parse_cli_u32(ctx_start);
+            if (!start_val) {
+                fmt::print(stderr, "--start {}\n", start_val.message());
+                return 2;
+            }
+            psd::FunctionContextRequest req;
+            req.manifest = psd::path_from_utf8(ctx_manifest);
+            req.module = ctx_module;
+            req.start = start_val.value();
+            if (!ctx_end.empty()) {
+                const auto end_val = parse_cli_u32(ctx_end);
+                if (!end_val) {
+                    fmt::print(stderr, "--end {}\n", end_val.message());
+                    return 2;
+                }
+                req.end = end_val.value();
+            }
+            req.count = ctx_count;
+            if (!ctx_functions.empty()) {
+                req.functions_file = psd::path_from_utf8(ctx_functions);
+            }
+            req.max_structs = ctx_max_structs;
+            req.include_hexrays = !ctx_no_hexrays;
+            const auto report = psd::build_function_context(req);
+            if (!report) {
+                fmt::print(stderr, "{}\n", report.message());
+                return 1;
+            }
+            fmt::print("{}", report.value().markdown);
             return 0;
         }
         if (merge_cmd->parsed()) {
