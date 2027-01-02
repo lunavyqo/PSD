@@ -1036,6 +1036,9 @@ Result<CheckUnitReport> check_unit(const CheckUnitRequest& request) {
     if (!manifest) {
         return manifest.error();
     }
+    for (const auto& mod : manifest.value().modules) {
+        PSD_TRY(check_protected_ranges(mod.spec));
+    }
     auto config = request.config.empty() ? load_default_psd_config() : load_psd_config(request.config);
     if (!config) {
         return config.error();
@@ -1285,6 +1288,14 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
         return Error{"unknown module '" + request.module + "'"};
     }
 
+    const auto guarded = load_protected_ranges(mod->spec);
+    if (!guarded) {
+        return guarded.error();
+    }
+    const auto owner = mod->spec.name + " range";
+    PSD_TRY(check_protected_span(guarded.value(), owner, request.start,
+                                 request.end && *request.end > request.start ? *request.end : request.start + 1U));
+
     const auto root = request.manifest.parent_path().empty() ? std::filesystem::path(".") : request.manifest.parent_path();
     auto fn_path = request.functions_file;
     if (fn_path.empty()) {
@@ -1331,6 +1342,7 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
         }
     }
 
+    PSD_TRY(check_protected_span(guarded.value(), owner, request.start, end_addr));
     const auto range = find_compiler_range(*mod, request.start, end_addr);
     if (!range) {
         return range.error();
@@ -1654,6 +1666,7 @@ Result<MergeSlicesReport> merge_slices(const MergeSlicesRequest& request) {
     MergeSlicesReport report;
     for (const auto mod_idx : mod_indices) {
         const auto& mod = manifest.value().modules[mod_idx];
+        PSD_TRY(check_protected_ranges(mod.spec));
         auto parsed = parse_delinks_file(mod.spec.delinks);
         if (!parsed) {
             return parsed.error();
@@ -2143,12 +2156,19 @@ std::optional<std::string> find_type_definition_in_headers(const std::vector<std
 
 std::string decode_binary_data_snippet(const LoadedModuleImage& image,
                                        const std::map<std::string, std::pair<std::uint32_t, std::uint32_t>>& sections,
-                                       std::uint32_t addr) {
+                                       std::uint32_t addr, const std::vector<ProtectedRange>& guarded) {
     if (addr < image.base) {
         return {};
     }
     const auto off = static_cast<std::size_t>(addr - image.base);
-    if (off >= image.bytes.size()) {
+    // Stop before the next protected range.
+    auto limit = image.bytes.size();
+    for (const auto& range : guarded) {
+        if (range.start > addr) {
+            limit = std::min(limit, static_cast<std::size_t>(range.start - image.base));
+        }
+    }
+    if (off >= limit) {
         return {};
     }
     auto in_section = [&](const char* name) {
@@ -2167,9 +2187,9 @@ std::string decode_binary_data_snippet(const LoadedModuleImage& image,
 
     // Detect jump table: 3+ consecutive 4-byte aligned pointers into .text
     const auto text_it = sections.find(".text");
-    if ((addr & 3U) == 0U && text_it != sections.end() && off + 12U <= image.bytes.size()) {
+    if ((addr & 3U) == 0U && text_it != sections.end() && off + 12U <= limit) {
         std::vector<std::uint32_t> targets;
-        for (std::size_t k = 0; k < 24U && off + (k + 1U) * 4U <= image.bytes.size(); ++k) {
+        for (std::size_t k = 0; k < 24U && off + (k + 1U) * 4U <= limit; ++k) {
             const auto w = read_u32_le(off + k * 4U);
             if ((w & 3U) == 0U && w >= text_it->second.first && w < text_it->second.second) {
                 targets.push_back(w);
@@ -2195,7 +2215,7 @@ std::string decode_binary_data_snippet(const LoadedModuleImage& image,
     // Detect printable ASCII C string (>= 3 chars before NUL)
     std::string str;
     bool terminated = false;
-    for (std::size_t k = 0; k < 64U && off + k < image.bytes.size(); ++k) {
+    for (std::size_t k = 0; k < 64U && off + k < limit; ++k) {
         const auto b = image.bytes[off + k];
         if (b == 0U) {
             terminated = true;
@@ -2219,10 +2239,10 @@ std::string decode_binary_data_snippet(const LoadedModuleImage& image,
     }
 
     // Otherwise emit up to 4 raw 32-bit hex words (skip all-zero buffers)
-    if ((addr & 3U) == 0U && off + 4U <= image.bytes.size()) {
+    if ((addr & 3U) == 0U && off + 4U <= limit) {
         std::vector<std::uint32_t> words;
         bool any_nonzero = false;
-        for (std::size_t k = 0; k < 4U && off + (k + 1U) * 4U <= image.bytes.size(); ++k) {
+        for (std::size_t k = 0; k < 4U && off + (k + 1U) * 4U <= limit; ++k) {
             const auto w = read_u32_le(off + k * 4U);
             if (w != 0U) {
                 any_nonzero = true;
@@ -2333,6 +2353,14 @@ Result<FunctionContextReport> build_function_context(const FunctionContextReques
         return Error{"unknown module '" + request.module + "'"};
     }
 
+    const auto guarded = load_protected_ranges(mod->spec);
+    if (!guarded) {
+        return guarded.error();
+    }
+    const auto owner = mod->spec.name + " range";
+    PSD_TRY(check_protected_span(guarded.value(), owner, request.start,
+                                 request.end && *request.end > request.start ? *request.end : request.start + 1U));
+
     const auto root = request.manifest.parent_path().empty() ? std::filesystem::path(".") : request.manifest.parent_path();
     auto fn_path = request.functions_file;
     if (fn_path.empty()) {
@@ -2375,6 +2403,16 @@ Result<FunctionContextReport> build_function_context(const FunctionContextReques
         if (chosen.empty()) {
             return Error{fmt::format("no functions found inside [0x{:08X}, 0x{:08X})", request.start, end_addr)};
         }
+    }
+
+    PSD_TRY(check_protected_span(guarded.value(), owner, request.start, end_addr));
+    std::vector<ProtectedRange> slus_guarded;
+    if (slus_mod != nullptr && slus_mod != mod) {
+        auto loaded = load_protected_ranges(slus_mod->spec);
+        if (!loaded) {
+            return loaded.error();
+        }
+        slus_guarded = std::move(loaded.value());
     }
 
     auto parsed_delinks = parse_delinks_file(mod->spec.delinks);
@@ -2619,13 +2657,18 @@ Result<FunctionContextReport> build_function_context(const FunctionContextReques
             referenced_callees.insert(base_sym);
         }
         std::string extra;
-        if (tmod == mod->spec.name && !is_fn) {
-            const auto snippet = decode_binary_data_snippet(image.value(), parsed_delinks.value().sections, taddr);
+        const auto* hidden = find_protected_range(tmod == mod->spec.name ? guarded.value() : slus_guarded, taddr, taddr + 1U);
+        if (hidden != nullptr) {
+            extra = fmt::format(", protected [0x{:08X}, 0x{:08X}): reference it as extern only", hidden->start, hidden->end);
+        } else if (tmod == mod->spec.name && !is_fn) {
+            const auto snippet =
+                decode_binary_data_snippet(image.value(), parsed_delinks.value().sections, taddr, guarded.value());
             if (!snippet.empty()) {
                 data_rows.push_back(fmt::format("- `0x{:08X}` (`{}`): {}", taddr, display_sym, snippet));
             }
         }
-        ref_rows.push_back(fmt::format("- `0x{:08X}` → `{}` ({}{})", taddr, display_sym, tmod, is_fn ? ", fn" : ", data"));
+        ref_rows.push_back(
+            fmt::format("- `0x{:08X}` → `{}` ({}{}{})", taddr, display_sym, tmod, is_fn ? ", fn" : ", data", extra));
     }
 
     // Load headers & match declarations, fixed RAM macros, and transitive structs

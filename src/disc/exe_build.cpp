@@ -1856,6 +1856,14 @@ Result<BuildManifest> parse_build_manifest(std::string_view text, const std::fil
     if (!json.value().contains("modules") || !json.value().at("modules").is_array() || json.value().at("modules").empty()) {
         return Error{where + " needs a non-empty modules array"};
     }
+    std::filesystem::path protected_ranges;
+    if (json.value().contains("protected_ranges")) {
+        const auto& value = json.value().at("protected_ranges");
+        if (!value.is_string() || value.get<std::string>().empty()) {
+            return Error{where + " protected_ranges must be a path"};
+        }
+        protected_ranges = resolve_against(base, value.get<std::string>());
+    }
     std::set<std::string> names;
     for (const auto& entry : json.value().at("modules")) {
         if (!entry.is_object()) {
@@ -1906,6 +1914,7 @@ Result<BuildManifest> parse_build_manifest(std::string_view text, const std::fil
         module.spec.relocs = resolve_against(base, relocs.value());
         module.spec.base = base_address.value();
         module.spec.gp = gp.value();
+        module.spec.protected_ranges = protected_ranges;
         if (entry.contains("compiler")) {
             if (!entry.at("compiler").is_string()) {
                 return Error{name.value() + " compiler must be a string"};
@@ -2366,6 +2375,9 @@ Result<std::string> compute_module_link_signature(const std::filesystem::path& d
 }
 
 Result<BuildReport> build_modules(const BuildRequest& request) {
+    for (const auto& module : request.manifest.modules) {
+        PSD_TRY(check_protected_ranges(module.spec));
+    }
     auto config = request.config.empty() ? load_default_psd_config() : load_psd_config(request.config);
     if (!config) {
         return config.error();

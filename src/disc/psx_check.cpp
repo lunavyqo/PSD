@@ -1467,6 +1467,48 @@ Result<PsxCheck> check_with_psyq(const std::filesystem::path& assembly, std::spa
     return check;
 }
 
+namespace {
+
+// PSYLINK 2.37 defaults to /n256 and accepts two objects fewer than /n.
+constexpr std::size_t kPsylinkDefaultObjects = 254;
+constexpr std::size_t kPsylinkMaxLimit = 32768;
+
+std::string psylink_options_for(std::size_t objects) {
+    if (objects <= kPsylinkDefaultObjects) {
+        return "/c";
+    }
+    std::size_t limit = 512;
+    while (limit < objects + 16U && limit < kPsylinkMaxLimit) {
+        limit *= 2U;
+    }
+    return "/c /n" + std::to_string(limit);
+}
+
+}  // namespace
+
+std::string psylink_options(std::string_view script) {
+    std::size_t objects = 0;
+    std::size_t cursor = 0;
+    while (cursor < script.size()) {
+        auto end = script.find('\n', cursor);
+        if (end == std::string_view::npos) {
+            end = script.size();
+        }
+        auto line = script.substr(cursor, end - cursor);
+        cursor = end + 1U;
+        const auto first = line.find_first_not_of(" \t");
+        if (first == std::string_view::npos) {
+            continue;
+        }
+        line.remove_prefix(first);
+        const auto word = line.substr(0, line.find_first_of(" \t\r"));
+        if (iequals(word, "include")) {
+            ++objects;
+        }
+    }
+    return psylink_options_for(objects);
+}
+
 Result<std::vector<std::uint8_t>> link_psyq_script(const std::filesystem::path& script) {
     std::error_code error;
     if (!std::filesystem::is_regular_file(script, error)) {
@@ -1484,8 +1526,18 @@ Result<std::vector<std::uint8_t>> link_psyq_script(const std::filesystem::path& 
     const auto map_path = directory / "linked.map";
     std::filesystem::remove(bin_path, error);
     std::filesystem::remove(map_path, error);
-    const auto ran = run_psyq(linker, directory, std::string("/c @") + script_name + ",linked.cpe,,linked.map", log_path,
-                              "the PSYQ linker failed");
+    const auto text = read_binary_file(script);
+    if (!text) {
+        return text.error();
+    }
+    const auto files = " @" + script_name + ",linked.cpe,,linked.map";
+    auto options = psylink_options(std::string_view(reinterpret_cast<const char*>(text.value().data()), text.value().size()));
+    auto ran = run_psyq(linker, directory, options + files, log_path, "the PSYQ linker failed");
+    // Libraries and nested command files add objects the include count misses.
+    if (!ran && ran.message().find("Too many modules") != std::string::npos) {
+        options = psylink_options_for(kPsylinkMaxLimit);
+        ran = run_psyq(linker, directory, options + files, log_path, "the PSYQ linker failed");
+    }
     if (!ran) {
         return ran.error();
     }
