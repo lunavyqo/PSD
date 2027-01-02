@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <map>
 #include <regex>
 #include <set>
@@ -396,14 +397,41 @@ struct ScannedReloc {
     std::string kind;
     std::uint32_t to = 0;
     std::string module;
+    std::uint32_t addend = 0;
 };
+
+std::string reloc_line(const ScannedReloc& r) {
+    const auto add = r.addend != 0U ? fmt::format(" add:0x{:X}", r.addend) : std::string{};
+    return fmt::format("from:0x{:08X} kind:{} to:0x{:08X}{} module:{}", r.from, r.kind, r.to, add, r.module);
+}
+
+std::uint32_t add_signed(std::uint32_t base, std::uint32_t imm) {
+    return base + static_cast<std::uint32_t>(sign_extend_16(imm));
+}
 
 struct LoadedModuleImage {
     std::uint32_t base = 0;
     std::vector<std::uint8_t> bytes;
     std::optional<std::uint32_t> gp;
     bool is_overlay = false;
+
+    bool has_word(std::uint32_t addr) const {
+        return addr >= base && static_cast<std::uint64_t>(addr - base) + 4U <= bytes.size();
+    }
+    std::uint32_t word(std::uint32_t addr) const {
+        const auto off = static_cast<std::size_t>(addr - base);
+        return static_cast<std::uint32_t>(bytes[off]) | (static_cast<std::uint32_t>(bytes[off + 1U]) << 8U) |
+               (static_cast<std::uint32_t>(bytes[off + 2U]) << 16U) |
+               (static_cast<std::uint32_t>(bytes[off + 3U]) << 24U);
+    }
 };
+
+using SectionMap = std::map<std::string, std::pair<std::uint32_t, std::uint32_t>>;
+
+bool in_sections(const SectionMap& secs, std::uint32_t addr) {
+    return std::any_of(secs.begin(), secs.end(),
+                       [addr](const auto& s) { return addr >= s.second.first && addr < s.second.second; });
+}
 
 Result<LoadedModuleImage> load_module_image(const DelinkModuleSpec& spec) {
     const auto raw = read_binary_file(spec.binary);
@@ -439,7 +467,8 @@ void scan_mips_relocs(const LoadedModuleImage& image, std::uint32_t start, std::
                       const std::map<std::string, std::pair<std::uint32_t, std::uint32_t>>& mod_sections,
                       const std::map<std::string, std::pair<std::uint32_t, std::uint32_t>>& slus_sections,
                       const std::string& slus_name, std::vector<ScannedReloc>& out_relocs,
-                      std::set<std::pair<std::uint32_t, std::string>>& out_targets) {
+                      std::set<std::pair<std::uint32_t, std::string>>& out_targets,
+                      std::set<std::uint32_t>* out_fixed = nullptr) {
     auto span_bounds = [](const std::map<std::string, std::pair<std::uint32_t, std::uint32_t>>& secs) {
         std::uint32_t lo = 0xFFFFFFFFU;
         std::uint32_t hi = 0U;
@@ -453,12 +482,18 @@ void scan_mips_relocs(const LoadedModuleImage& image, std::uint32_t start, std::
     const auto [mod_lo, mod_hi] = span_bounds(mod_sections);
     const auto [slus_lo, slus_hi] = span_bounds(slus_sections);
 
+    // Addresses between two sections are fixed RAM, which no symbol can name.
     auto classify = [&](std::uint32_t addr) -> std::string {
-        if (mod_lo < mod_hi && addr >= mod_lo && addr < mod_hi) {
+        if (in_sections(mod_sections, addr)) {
             return mod_name;
         }
-        if (image.is_overlay && !slus_name.empty() && slus_lo < slus_hi && addr >= slus_lo && addr < slus_hi) {
+        const bool cross = image.is_overlay && !slus_name.empty();
+        if (cross && in_sections(slus_sections, addr)) {
             return slus_name;
+        }
+        if (out_fixed != nullptr &&
+            ((addr >= mod_lo && addr < mod_hi) || (cross && addr >= slus_lo && addr < slus_hi))) {
+            out_fixed->insert(addr);
         }
         return {};
     };
@@ -467,7 +502,7 @@ void scan_mips_relocs(const LoadedModuleImage& image, std::uint32_t start, std::
     std::set<std::pair<std::uint32_t, std::string>> seen;
     auto push_reloc = [&](std::uint32_t from, std::string kind, std::uint32_t to, const std::string& tmod) {
         if (seen.insert({from, kind}).second) {
-            out_relocs.push_back(ScannedReloc{from, std::move(kind), to, tmod});
+            out_relocs.push_back(ScannedReloc{from, std::move(kind), to, tmod, 0U});
         }
     };
 
@@ -492,9 +527,12 @@ void scan_mips_relocs(const LoadedModuleImage& image, std::uint32_t start, std::
         if (op == 2U || op == 3U) {
             const auto target = (pc & 0xF0000000U) | ((word & 0x03FFFFFFU) << 2U);
             const auto tmod = classify(target);
-            if (!tmod.empty() && !(op == 2U && target >= start && target < end)) {
+            if (!tmod.empty()) {
+                // The assembler relocates every j, including jumps inside one function.
                 push_reloc(pc, "jump", target, tmod);
-                out_targets.insert({target, tmod});
+                if (!(op == 2U && target >= start && target < end)) {
+                    out_targets.insert({target, tmod});
+                }
             }
             pending_lui.clear();
             continue;
@@ -556,6 +594,315 @@ void scan_mips_relocs(const LoadedModuleImage& image, std::uint32_t start, std::
             }
         }
     }
+}
+
+std::uint32_t op_of(std::uint32_t w) { return w >> 26U; }
+std::uint32_t rs_of(std::uint32_t w) { return (w >> 21U) & 0x1FU; }
+std::uint32_t rt_of(std::uint32_t w) { return (w >> 16U) & 0x1FU; }
+std::uint32_t rd_of(std::uint32_t w) { return (w >> 11U) & 0x1FU; }
+bool is_special(std::uint32_t w, std::uint32_t funct) { return op_of(w) == 0U && (w & 0x3FU) == funct; }
+
+// The register an instruction writes, or 0.
+std::uint32_t written_reg(std::uint32_t w) {
+    const auto op = op_of(w);
+    if (op == 0U) {
+        switch (w & 0x3FU) {
+        case 0x08U: case 0x0CU: case 0x0DU: case 0x11U: case 0x13U:
+        case 0x18U: case 0x19U: case 0x1AU: case 0x1BU:
+            return 0U;
+        default:
+            return rd_of(w);
+        }
+    }
+    if (op == 3U) {
+        return 31U;
+    }
+    if (op <= 7U || (op >= 0x28U && op <= 0x2EU) || op >= 0x30U) {
+        return 0U;
+    }
+    if (op >= 0x10U && op <= 0x13U) {
+        return rs_of(w) == 0U || rs_of(w) == 2U ? rt_of(w) : 0U;
+    }
+    return rt_of(w);
+}
+
+struct JumpTable {
+    std::uint32_t func = 0;
+    std::uint32_t jump = 0;
+    std::uint32_t base = 0;
+    std::uint32_t hi = 0;
+    std::uint32_t lo = 0;
+    // False when no bounds check gave the size; entries then run as far as they fit.
+    bool bounded = false;
+    std::vector<std::uint32_t> entries;
+
+    std::uint32_t end() const { return base + static_cast<std::uint32_t>(entries.size()) * 4U; }
+};
+
+constexpr std::size_t kNoInsn = static_cast<std::size_t>(-1);
+
+// Finds the switch tables GCC emits: sltiu, beq, sll by 2, lui, addu, lw, jr.
+// The table address may also be loaded into a saved register before a loop.
+std::vector<JumpTable> find_jump_tables(const LoadedModuleImage& image, const FunctionEntry& f,
+                                        const std::vector<ProtectedRange>& guarded) {
+    std::vector<JumpTable> out;
+    const std::uint32_t fend = f.addr + f.size;
+    std::vector<std::uint32_t> ws;
+    for (std::uint32_t pc = f.addr; pc + 4U <= fend && image.has_word(pc); pc += 4U) {
+        ws.push_back(image.word(pc));
+    }
+    const auto pc_of = [&](std::size_t i) { return f.addr + static_cast<std::uint32_t>(i) * 4U; };
+    constexpr std::size_t kNear = 48U;
+
+    const auto def_of = [&](std::size_t i, std::uint32_t reg) -> std::size_t {
+        if (reg == 0U) {
+            return kNoInsn;
+        }
+        const bool saved = (reg >= 16U && reg <= 23U) || reg == 30U;
+        for (std::size_t j = i; j-- > 0U;) {
+            if (!saved && i - j > kNear) {
+                break;
+            }
+            if (written_reg(ws[j]) == reg) {
+                return j;
+            }
+        }
+        return kNoInsn;
+    };
+
+    struct Address {
+        std::uint32_t value = 0;
+        std::size_t hi = kNoInsn;
+        std::size_t lo = kNoInsn;
+        std::size_t add = kNoInsn;
+        std::uint32_t index = 0;
+    };
+    const auto resolve = [&](const auto& self, std::size_t i, std::uint32_t reg, int depth) -> std::optional<Address> {
+        const auto j = def_of(i, reg);
+        if (j == kNoInsn || depth > 6) {
+            return std::nullopt;
+        }
+        const auto w = ws[j];
+        if (op_of(w) == 15U) {
+            Address a;
+            a.value = (w & 0xFFFFU) << 16U;
+            a.hi = j;
+            return a;
+        }
+        if (op_of(w) == 9U) {
+            auto a = self(self, j, rs_of(w), depth + 1);
+            if (!a || a->lo != kNoInsn) {
+                return std::nullopt;
+            }
+            a->value = add_signed(a->value, w);
+            a->lo = j;
+            return a;
+        }
+        if (is_special(w, 0x21U)) {
+            auto left = self(self, j, rs_of(w), depth + 1);
+            auto right = self(self, j, rt_of(w), depth + 1);
+            if (left.has_value() == right.has_value()) {
+                return std::nullopt;
+            }
+            Address a = left ? *left : *right;
+            const auto other = left ? rt_of(w) : rs_of(w);
+            if (other != 0U) {
+                if (a.add != kNoInsn) {
+                    return std::nullopt;
+                }
+                a.add = j;
+                a.index = other;
+            }
+            return a;
+        }
+        return std::nullopt;
+    };
+
+    const auto entry_at = [&](std::uint32_t addr) -> std::optional<std::uint32_t> {
+        if (!image.has_word(addr) || find_protected_range(guarded, addr, addr + 4U) != nullptr) {
+            return std::nullopt;
+        }
+        const auto w = image.word(addr);
+        if ((w & 3U) != 0U || w < f.addr || w >= fend) {
+            return std::nullopt;
+        }
+        return w;
+    };
+
+    for (std::size_t i = 0; i < ws.size(); ++i) {
+        if (!is_special(ws[i], 8U) || rs_of(ws[i]) == 31U) {
+            continue;
+        }
+        const auto load = def_of(i, rs_of(ws[i]));
+        if (load == kNoInsn || op_of(ws[load]) != 0x23U) {
+            continue;
+        }
+        auto a = resolve(resolve, load, rs_of(ws[load]), 0);
+        if (!a || a->add == kNoInsn) {
+            continue;
+        }
+        if (a->lo == kNoInsn) {
+            a->value = add_signed(a->value, ws[load]);
+            a->lo = load;
+        } else if ((ws[load] & 0xFFFFU) != 0U) {
+            continue;
+        }
+        if ((a->value & 3U) != 0U || !entry_at(a->value)) {
+            continue;
+        }
+
+        std::uint32_t source = 0;
+        const auto shift = def_of(a->add, a->index);
+        if (shift != kNoInsn && is_special(ws[shift], 0U) && ((ws[shift] >> 6U) & 0x1FU) == 2U) {
+            source = rt_of(ws[shift]);
+        }
+        std::uint32_t count = 0;
+        for (const bool exact : {true, false}) {
+            for (std::size_t j = i; j-- > 0U && i - j <= kNear;) {
+                if (op_of(ws[j]) == 11U && (!exact || (source != 0U && rs_of(ws[j]) == source))) {
+                    count = ws[j] & 0xFFFFU;
+                    break;
+                }
+            }
+            if (count != 0U) {
+                break;
+            }
+        }
+
+        JumpTable t;
+        t.func = f.addr;
+        t.jump = pc_of(i);
+        t.base = a->value;
+        t.hi = pc_of(a->hi);
+        t.lo = pc_of(a->lo);
+        t.bounded = count != 0U;
+        const std::uint32_t limit = t.bounded ? count : 1024U;
+        for (std::uint32_t k = 0; k < limit; ++k) {
+            const auto e = entry_at(t.base + k * 4U);
+            if (!e) {
+                break;
+            }
+            t.entries.push_back(*e);
+        }
+        if (t.bounded ? t.entries.size() != count : t.entries.size() < 3U) {
+            continue;
+        }
+        const bool seen = std::any_of(out.begin(), out.end(), [&](const JumpTable& o) { return o.base == t.base; });
+        if (!seen) {
+            out.push_back(std::move(t));
+        }
+    }
+    return out;
+}
+
+// GCC aligns each jump table to 8 bytes from the start of the file's .rodata.
+std::uint32_t next_table_addr(std::uint32_t start, std::uint32_t end) {
+    return start + ((end - start + 7U) & ~7U);
+}
+
+bool zero_filled(const LoadedModuleImage& image, std::uint32_t start, std::uint32_t end) {
+    for (std::uint32_t a = start; a < end; a += 4U) {
+        if (!image.has_word(a) || image.word(a) != 0U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether tables laid out one after another fit a .rodata range starting at `start`.
+bool tables_follow(const LoadedModuleImage& image, std::uint32_t start, std::uint32_t end,
+                   const std::vector<JumpTable>& tables) {
+    for (const auto& t : tables) {
+        if (end < start || t.base != next_table_addr(start, end) || !zero_filled(image, end, t.base)) {
+            return false;
+        }
+        end = t.end();
+    }
+    return true;
+}
+
+// The name of the module's read-only data section, or empty.
+std::string rodata_name(const ParsedDelinks& parsed) {
+    for (const auto& line : parsed.header) {
+        std::istringstream iss(line);
+        std::string name;
+        iss >> name;
+        for (std::string tok; iss >> tok;) {
+            if (tok == "kind:rodata" && parsed.sections.count(name) != 0U) {
+                return name;
+            }
+        }
+    }
+    return {};
+}
+
+const SectionSpan* find_span(const DelinkSlice& sl, const std::string& name) {
+    for (const auto& sp : sl.secs) {
+        if (!name.empty() && sp.name == name) {
+            return &sp;
+        }
+    }
+    return nullptr;
+}
+
+void set_rodata_span(DelinkSlice& sl, const std::string& name, std::uint32_t start, std::uint32_t end) {
+    SectionSpan span{name, start, end, fmt::format("    {} start:0x{:08X} end:0x{:08X}", name, start, end)};
+    for (auto& sp : sl.secs) {
+        if (sp.name == name) {
+            sp = std::move(span);
+            return;
+        }
+    }
+    sl.secs.insert(sl.secs.begin(), std::move(span));
+}
+
+// Joins two .rodata ranges of one file. `later` holds the tables inside the
+// second range, which must stay aligned when measured from the first.
+std::optional<std::pair<std::uint32_t, std::uint32_t>> join_rodata(const LoadedModuleImage& image,
+                                                                   std::pair<std::uint32_t, std::uint32_t> first,
+                                                                   std::pair<std::uint32_t, std::uint32_t> second,
+                                                                   const std::vector<JumpTable>& later) {
+    if (second.first < first.second) {
+        return std::nullopt;
+    }
+    const bool leads = !later.empty() && later.front().base == second.first;
+    const auto want = leads ? next_table_addr(first.first, first.second) : first.second;
+    if (second.first != want || !zero_filled(image, first.second, second.first)) {
+        return std::nullopt;
+    }
+    for (const auto& t : later) {
+        if (((t.base - first.first) & 7U) != 0U) {
+            return std::nullopt;
+        }
+    }
+    return std::pair<std::uint32_t, std::uint32_t>{first.first, second.second};
+}
+
+// Explicit sizes of data symbols, from kind:data(word[N]) and similar.
+std::map<std::uint32_t, std::uint32_t> parse_data_sizes(const std::filesystem::path& path) {
+    std::map<std::uint32_t, std::uint32_t> out;
+    const auto text = read_text(path);
+    if (!text) {
+        return out;
+    }
+    static const std::regex re(R"(kind:data\((byte|short|word)(?:\[(0[xX][0-9A-Fa-f]+|[0-9]+)\])?\))");
+    for (const auto& line : split_lines(text.value())) {
+        std::smatch m;
+        if (line.find("kind:data(") == std::string::npos || !std::regex_search(line, m, re)) {
+            continue;
+        }
+        const auto addr = extract_line_addr(line, false);
+        if (!addr) {
+            continue;
+        }
+        const std::uint32_t unit = m[1] == "word" ? 4U : m[1] == "short" ? 2U : 1U;
+        try {
+            const auto count = m[2].matched ? static_cast<std::uint32_t>(std::stoul(m[2].str(), nullptr, 0)) : 1U;
+            out[*addr] = std::max(out[*addr], unit * count);
+        } catch (...) {
+        }
+    }
+    return out;
 }
 
 bool module_matches(const BuildModule& m, std::string_view query) {
@@ -936,8 +1283,42 @@ BuildSource find_source(const BuildModule& mod, const std::filesystem::path& man
     return {};
 }
 
-bool is_simple_text_slice(const DelinkSlice& sl) {
-    return sl.secs.size() == 1U && sl.secs[0].name == ".text";
+// A file merge can join: code, plus at most one .rodata range.
+bool is_mergeable_slice(const DelinkSlice& sl, const std::string& ro_name) {
+    if (find_span(sl, ".text") == nullptr) {
+        return false;
+    }
+    return sl.secs.size() == 1U || (sl.secs.size() == 2U && find_span(sl, ro_name) != nullptr);
+}
+
+// Runs of word relocations inside a .rodata range, which mark its jump tables.
+std::vector<JumpTable> configured_tables(const std::set<std::uint32_t>& words, const SectionSpan& span) {
+    std::vector<JumpTable> out;
+    for (auto it = words.lower_bound(span.start); it != words.end() && *it < span.end; ++it) {
+        if (out.empty() || out.back().end() != *it) {
+            JumpTable t;
+            t.base = *it;
+            out.push_back(std::move(t));
+        }
+        out.back().entries.push_back(0U);
+    }
+    return out;
+}
+
+std::set<std::uint32_t> parse_word_relocs(const std::filesystem::path& path) {
+    std::set<std::uint32_t> out;
+    const auto text = read_text(path);
+    if (!text) {
+        return out;
+    }
+    for (const auto& line : split_lines(text.value())) {
+        if (line.find("kind:word") != std::string::npos) {
+            if (const auto addr = extract_line_addr(line, true)) {
+                out.insert(*addr);
+            }
+        }
+    }
+    return out;
 }
 
 std::vector<std::string> find_static_collisions(const std::vector<std::filesystem::path>& paths) {
@@ -1404,6 +1785,105 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
     report.existing_slices = parsed_delinks.value().slices.size();
     report.function_count = chosen.size();
 
+    // Work out the .rodata range that holds this code's jump tables.
+    using Span = std::pair<std::uint32_t, std::uint32_t>;
+    const auto& delinks = parsed_delinks.value();
+    const auto ro_name = rodata_name(delinks);
+    const Span ro_bounds = ro_name.empty() ? Span{} : delinks.sections.at(ro_name);
+    std::vector<JumpTable> tables;
+    for (const auto& f : chosen) {
+        auto found = find_jump_tables(image.value(), f, guarded.value());
+        tables.insert(tables.end(), found.begin(), found.end());
+    }
+    std::optional<Span> table_span;
+    std::string table_problem;
+    if (!tables.empty()) {
+        const Span span{tables.front().base, tables.back().end()};
+        for (const auto& t : tables) {
+            if (!t.bounded) {
+                table_problem = fmt::format("the size of the jump table at 0x{:08X} is unknown", t.base);
+            } else if (ro_name.empty() || t.base < ro_bounds.first || t.end() > ro_bounds.second) {
+                table_problem = fmt::format("the jump table [0x{:08X}, 0x{:08X}) is outside the module's .rodata section",
+                                            t.base, t.end());
+                const auto code = delinks.sections.find(".text");
+                if (!ro_name.empty() && code != delinks.sections.end() && code->second.first == ro_bounds.second &&
+                    t.base >= code->second.first && span.second <= funcs.value().front().addr) {
+                    table_problem += fmt::format("; the {}/.text boundary in {} should be 0x{:08X}", ro_name,
+                                                 relative_source_display(root, mod->spec.delinks),
+                                                 funcs.value().front().addr);
+                }
+            }
+            if (!table_problem.empty()) {
+                break;
+            }
+        }
+        if (table_problem.empty() && !tables_follow(image.value(), span.first, span.first, tables)) {
+            table_problem = "the jump tables are not laid out as one file would place them";
+        }
+        if (table_problem.empty() && find_protected_range(guarded.value(), span.first, span.second) != nullptr) {
+            table_problem = "the jump tables overlap a protected range";
+        }
+        for (const auto& sl : delinks.slices) {
+            const auto* other = find_span(sl, ro_name);
+            if (!table_problem.empty() || other == nullptr) {
+                continue;
+            }
+            if (other->start < span.second && span.first < other->end) {
+                table_problem = fmt::format("the jump tables overlap {} of {}", ro_name, sl.name);
+            } else if (sl.has_text && (sl.text_start < request.start) != (other->start < span.first)) {
+                table_problem = fmt::format("the jump tables are out of link order with {}", sl.name);
+            }
+        }
+        if (table_problem.empty()) {
+            for (const auto& [addr, size] : parse_data_sizes(mod->spec.symbols)) {
+                const auto sym_end = static_cast<std::uint64_t>(addr) + size;
+                if ((addr < span.first && sym_end > span.first) || (addr < span.second && sym_end > span.second)) {
+                    table_problem = fmt::format("the jump tables cut through the symbol at 0x{:08X}", addr);
+                    break;
+                }
+            }
+        }
+        if (table_problem.empty()) {
+            table_span = span;
+        } else {
+            report.notes.push_back("jump tables not set up: " + table_problem);
+        }
+    }
+
+    // The .rodata range of `sl` once this code joins it.
+    const auto joined_rodata = [&](const DelinkSlice& sl) -> std::optional<Span> {
+        const auto* have = find_span(sl, ro_name);
+        if (!table_span || have == nullptr) {
+            return table_span;
+        }
+        const Span old{have->start, have->end};
+        if (sl.text_end == request.start) {
+            return join_rodata(image.value(), old, *table_span, tables);
+        }
+        std::vector<JumpTable> later;
+        for (const auto& f : funcs.value()) {
+            if (f.addr >= sl.text_start && f.addr + f.size <= sl.text_end) {
+                for (auto& t : find_jump_tables(image.value(), f, guarded.value())) {
+                    if (t.base >= old.first && t.end() <= old.second) {
+                        later.push_back(std::move(t));
+                    }
+                }
+            }
+        }
+        return join_rodata(image.value(), *table_span, old, later);
+    };
+    const auto may_extend = [&](const DelinkSlice& sl) {
+        if (!may_auto_merge(*mod, sl, request.start, end_addr)) {
+            return false;
+        }
+        if (table_span && !joined_rodata(sl)) {
+            report.notes.push_back(fmt::format("kept separate from {} because the jump tables do not line up in one file",
+                                               sl.name));
+            return false;
+        }
+        return true;
+    };
+
     // Detect if extending an adjacent existing slice (either explicitly requested via --file or auto-detected)
     std::optional<std::size_t> extend_slice_idx;
     if (!request.source_file.empty()) {
@@ -1430,7 +1910,7 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
             // Prefer extending the preceding adjacent slice (sl.text_end == request.start), then following (sl.text_start == end_addr)
             for (std::size_t i = 0; i < parsed_delinks.value().slices.size(); ++i) {
                 const auto& sl = parsed_delinks.value().slices[i];
-                if (sl.has_text && sl.text_end == request.start && may_auto_merge(*mod, sl, request.start, end_addr)) {
+                if (sl.has_text && sl.text_end == request.start && may_extend(sl)) {
                     extend_slice_idx = i;
                     break;
                 }
@@ -1438,7 +1918,7 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
             if (!extend_slice_idx) {
                 for (std::size_t i = 0; i < parsed_delinks.value().slices.size(); ++i) {
                     const auto& sl = parsed_delinks.value().slices[i];
-                    if (sl.has_text && sl.text_start == end_addr && may_auto_merge(*mod, sl, request.start, end_addr)) {
+                    if (sl.has_text && sl.text_start == end_addr && may_extend(sl)) {
                         extend_slice_idx = i;
                         break;
                     }
@@ -1454,6 +1934,21 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
         }
     }
     report.extended_existing = extend_slice_idx.has_value();
+
+    std::optional<Span> rodata_span = table_span;
+    if (extend_slice_idx && table_span) {
+        rodata_span = joined_rodata(delinks.slices[*extend_slice_idx]);
+        if (!rodata_span) {
+            report.notes.push_back(fmt::format(
+                "jump tables not set up: [0x{:08X}, 0x{:08X}) does not line up with the {} {} already owns",
+                table_span->first, table_span->second, ro_name, report.source_file));
+        }
+    }
+    if (rodata_span) {
+        report.rodata_section = ro_name;
+        report.rodata_start = rodata_span->first;
+        report.rodata_end = rodata_span->second;
+    }
     if (!mod->compiler_ranges.empty()) {
         BuildSource local = find_source(*mod, root, report.source_file);
         if (!extend_slice_idx) {
@@ -1469,6 +1964,78 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
         if (existing_syms.find(f.addr) == existing_syms.end()) {
             report.added_symbols.push_back(fmt::format("{} kind:function(size=0x{:X}) addr:0x{:08X}", f.name, f.size, f.addr));
             existing_syms[f.addr] = f.name;
+        }
+    }
+
+    // Point references into this code at the function that holds them.
+    const auto anchor = [&](ScannedReloc& r) {
+        if (r.module != mod->spec.name || r.to < request.start || r.to >= end_addr) {
+            return;
+        }
+        for (const auto& f : chosen) {
+            if (r.to > f.addr && r.to - f.addr < f.size) {
+                r.addend = r.to - f.addr;
+                r.to = f.addr;
+                return;
+            }
+        }
+    };
+    for (auto& r : scanned_relocs) {
+        if (r.kind == "jump") {
+            anchor(r);
+            scanned_targets.insert({r.to, r.module});
+        }
+    }
+
+    if (rodata_span) {
+        const auto& name = mod->spec.name;
+        for (const auto& t : tables) {
+            report.jump_tables.push_back(fmt::format("0x{:08X} ({} entries)", t.base, t.entries.size()));
+            if (existing_syms.find(t.base) == existing_syms.end()) {
+                const auto dname = fmt::format("D_{:08X}", t.base);
+                report.added_symbols.push_back(
+                    fmt::format("{} kind:data(word[{}]) addr:0x{:08X}", dname, t.entries.size(), t.base));
+                existing_syms[t.base] = dname;
+            }
+            const auto has = [&](std::uint32_t from) {
+                return existing_relocs.count(from) != 0U ||
+                       std::any_of(scanned_relocs.begin(), scanned_relocs.end(),
+                                   [from](const ScannedReloc& r) { return r.from == from; });
+            };
+            // delink pairs each hi with the next lo, so only fill in a pair that stands alone.
+            const bool crossed = std::any_of(scanned_relocs.begin(), scanned_relocs.end(), [&](const ScannedReloc& r) {
+                return (r.kind == "hi" || r.kind == "lo") && r.from > t.hi && r.from < t.lo;
+            });
+            if (!has(t.hi) && !has(t.lo) && !crossed) {
+                scanned_relocs.push_back(ScannedReloc{t.hi, "hi", t.base, name, 0U});
+                scanned_relocs.push_back(ScannedReloc{t.lo, "lo", t.base, name, 0U});
+            }
+            std::uint32_t at = t.base;
+            for (const auto entry : t.entries) {
+                scanned_relocs.push_back(ScannedReloc{at, "word", t.func, name, entry - t.func});
+                at += 4U;
+            }
+        }
+        std::stable_sort(scanned_relocs.begin(), scanned_relocs.end(),
+                         [](const ScannedReloc& a, const ScannedReloc& b) { return a.from < b.from; });
+
+        std::vector<std::uint32_t> outside;
+        for (const auto& [taddr, tmod] : scanned_targets) {
+            if (tmod == name && taddr >= ro_bounds.first && taddr < ro_bounds.second &&
+                (taddr < rodata_span->first || taddr >= rodata_span->second) &&
+                find_protected_range(guarded.value(), taddr, taddr + 1U) == nullptr) {
+                outside.push_back(taddr);
+            }
+        }
+        if (!outside.empty()) {
+            report.notes.push_back(fmt::format(
+                "this code also reads {} at 0x{:08X}{}. Reference it as extern, or widen the file's {} range to "
+                "define it here",
+                ro_name, outside.front(),
+                outside.size() > 1U ? fmt::format(" and {} more place{}", outside.size() - 1U,
+                                                  outside.size() == 2U ? "" : "s")
+                                    : std::string{},
+                ro_name));
         }
     }
 
@@ -1514,8 +2081,7 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
 
     for (const auto& r : scanned_relocs) {
         if (existing_relocs.find(r.from) == existing_relocs.end()) {
-            report.added_relocs.push_back(
-                fmt::format("from:0x{:08X} kind:{} to:0x{:08X} module:{}", r.from, r.kind, r.to, r.module));
+            report.added_relocs.push_back(reloc_line(r));
         }
     }
 
@@ -1541,6 +2107,9 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
             sl.secs.push_back(SectionSpan{".text", sl.text_start, sl.text_end,
                                           fmt::format("    .text start:0x{:08X} end:0x{:08X}", sl.text_start, sl.text_end)});
         }
+        if (rodata_span) {
+            set_rodata_span(sl, ro_name, rodata_span->first, rodata_span->second);
+        }
     } else {
         DelinkSlice added;
         added.name = report.source_file;
@@ -1549,6 +2118,9 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
         added.text_end = end_addr;
         added.secs.push_back(SectionSpan{".text", request.start, end_addr,
                                          fmt::format("    .text start:0x{:08X} end:0x{:08X}", request.start, end_addr)});
+        if (rodata_span) {
+            set_rodata_span(added, ro_name, rodata_span->first, rodata_span->second);
+        }
         parsed_delinks.value().slices.push_back(std::move(added));
     }
     std::stable_sort(parsed_delinks.value().slices.begin(), parsed_delinks.value().slices.end(),
@@ -1615,12 +2187,28 @@ Result<ScaffoldSliceReport> scaffold_slice(const ScaffoldSliceRequest& request) 
     std::error_code ec;
     if (!std::filesystem::exists(c_path, ec)) {
         std::filesystem::create_directories(c_path.parent_path(), ec);
-        std::vector<std::string> lines = {"#include \"common.h\""};
+        std::vector<std::filesystem::path> inc_dirs = manifest.value().includes;
+        inc_dirs.insert(inc_dirs.end(), mod->includes.begin(), mod->includes.end());
+        inc_dirs.push_back(root / "include");
+        const auto has_header = [&](const std::string& header) {
+            return std::any_of(inc_dirs.begin(), inc_dirs.end(), [&](const std::filesystem::path& dir) {
+                return std::filesystem::is_regular_file(dir / path_from_utf8(header), ec);
+            });
+        };
+        std::vector<std::string> lines;
+        for (const char* shared : {"common.h", "types.h"}) {
+            if (has_header(shared)) {
+                lines.push_back(fmt::format("#include \"{}\"", shared));
+                break;
+            }
+        }
         const auto mod_hdr = mod->spec.name + ".h";
-        if (std::filesystem::is_regular_file(root / "include" / mod_hdr, ec)) {
+        if (has_header(mod_hdr)) {
             lines.push_back("#include \"" + mod_hdr + "\"");
         }
-        lines.emplace_back();
+        if (!lines.empty()) {
+            lines.emplace_back();
+        }
         for (const auto& f : chosen) {
             const auto sym = existing_syms.count(f.addr) != 0U ? existing_syms[f.addr] : f.name;
             lines.push_back("void " + sym + "(void) {");
@@ -1677,9 +2265,18 @@ Result<MergeSlicesReport> merge_slices(const MergeSlicesRequest& request) {
 
         std::vector<std::vector<std::size_t>> run_indices;
         const auto& slices = parsed.value().slices;
+        const auto ro_name = rodata_name(parsed.value());
+        using Span = std::pair<std::uint32_t, std::uint32_t>;
+        std::map<std::string, Span> run_rodata;
+        std::optional<LoadedModuleImage> image;
+        std::set<std::uint32_t> word_relocs;
+        const auto span_of = [&](const DelinkSlice& sl) -> std::optional<Span> {
+            const auto* sp = find_span(sl, ro_name);
+            return sp != nullptr ? std::optional<Span>(Span{sp->start, sp->end}) : std::nullopt;
+        };
         std::size_t i = 0;
         while (i < slices.size()) {
-            if (!is_simple_text_slice(slices[i]) ||
+            if (!is_mergeable_slice(slices[i], ro_name) ||
                 !may_auto_merge(mod, slices[i], slices[i].text_start, slices[i].text_end)) {
                 ++i;
                 continue;
@@ -1690,10 +2287,32 @@ Result<MergeSlicesReport> merge_slices(const MergeSlicesRequest& request) {
                 continue;
             }
             std::vector<std::size_t> run = {i};
-            while (i + 1U < slices.size() && is_simple_text_slice(slices[i + 1U])) {
+            auto rodata = span_of(slices[i]);
+            while (i + 1U < slices.size() && is_mergeable_slice(slices[i + 1U], ro_name)) {
                 const auto nxt_flags = find_source_flags(mod, root, slices[i + 1U].name);
                 if (slices[i].text_end == slices[i + 1U].text_start && base_flags == nxt_flags &&
                     may_auto_merge(mod, slices[i], slices[i + 1U].text_start, slices[i + 1U].text_end)) {
+                    if (const auto next = span_of(slices[i + 1U])) {
+                        if (rodata) {
+                            if (!image) {
+                                auto loaded = load_module_image(mod.spec);
+                                if (!loaded) {
+                                    return loaded.error();
+                                }
+                                image = std::move(loaded.value());
+                                word_relocs = parse_word_relocs(mod.spec.relocs);
+                            }
+                            const auto joined = join_rodata(
+                                *image, *rodata, *next,
+                                configured_tables(word_relocs, *find_span(slices[i + 1U], ro_name)));
+                            if (!joined) {
+                                break;
+                            }
+                            rodata = joined;
+                        } else {
+                            rodata = next;
+                        }
+                    }
                     run.push_back(i + 1U);
                     ++i;
                 } else {
@@ -1701,6 +2320,9 @@ Result<MergeSlicesReport> merge_slices(const MergeSlicesRequest& request) {
                 }
             }
             if (run.size() > 1U) {
+                if (rodata) {
+                    run_rodata[slices[run.front()].name] = *rodata;
+                }
                 run_indices.push_back(std::move(run));
             }
             ++i;
@@ -1794,6 +2416,9 @@ Result<MergeSlicesReport> merge_slices(const MergeSlicesRequest& request) {
                         sl.text_end = mr.end;
                         sl.secs = {SectionSpan{".text", mr.start, mr.end,
                                                fmt::format("    .text start:0x{:08X} end:0x{:08X}", mr.start, mr.end)}};
+                        if (const auto ro = run_rodata.find(mr.keep_file); ro != run_rodata.end()) {
+                            set_rodata_span(sl, ro_name, ro->second.first, ro->second.second);
+                        }
                     }
                     updated_slices.push_back(std::move(sl));
                 }
@@ -2455,12 +3080,21 @@ Result<FunctionContextReport> build_function_context(const FunctionContextReques
 
     std::vector<ScannedReloc> scanned_relocs;
     std::set<std::pair<std::uint32_t, std::string>> scanned_targets;
+    // Hardware/fixed RAM addresses (0x1F80xxxx, 0x801Fxxxx, and gaps between sections)
+    std::set<std::uint32_t> extra_ram_addrs;
     scan_mips_relocs(image.value(), request.start, end_addr, mod->spec.name, parsed_delinks.value().sections,
                      slus_sections, slus_mod != nullptr ? slus_mod->spec.name : std::string{}, scanned_relocs,
-                     scanned_targets);
+                     scanned_targets, &extra_ram_addrs);
 
-    // Also scan for hardware/fixed RAM addresses (0x1F80xxxx, 0x801Fxxxx) via lui+lo/ori pairs
-    std::set<std::uint32_t> extra_ram_addrs;
+    std::map<std::uint32_t, JumpTable> tables;
+    for (const auto& f : chosen) {
+        for (auto& t : find_jump_tables(image.value(), f, guarded.value())) {
+            if (t.bounded) {
+                scanned_targets.erase({t.base, mod->spec.name});
+                tables.emplace(t.base, std::move(t));
+            }
+        }
+    }
     {
         std::map<std::uint32_t, std::uint32_t> lui_hi;
         for (std::uint32_t pc = request.start; pc + 4U <= end_addr; pc += 4U) {
@@ -2790,6 +3424,23 @@ Result<FunctionContextReport> build_function_context(const FunctionContextReques
             for (const auto& l : lines) {
                 md << "- `" << callee << "` → `" << l << "`\n";
             }
+        }
+    }
+
+    if (!tables.empty()) {
+        md << "\n### Jump Tables\n";
+        for (const auto& [base, t] : tables) {
+            md << fmt::format("- `0x{:08X}`, {} entries, used by the jump at `0x{:08X}`:", base, t.entries.size(), t.jump);
+            for (std::size_t k = 0; k < t.entries.size();) {
+                auto last = k;
+                while (last + 1U < t.entries.size() && t.entries[last + 1U] == t.entries[k]) {
+                    ++last;
+                }
+                const auto index = last == k ? fmt::format("{}", k) : fmt::format("{}-{}", k, last);
+                md << fmt::format(" [{}] {:08X}", index, t.entries[k]);
+                k = last + 1U;
+            }
+            md << "\n";
         }
     }
 

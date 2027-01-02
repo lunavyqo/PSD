@@ -1121,6 +1121,17 @@ int main(int argc, char** argv) {
             if (!r.settings.empty()) {
                 fmt::print("Compiler: {}\n", r.settings);
             }
+            if (!r.rodata_section.empty()) {
+                fmt::print("Rodata:   {} [0x{:08X}, 0x{:08X})  jump tables:", r.rodata_section, r.rodata_start,
+                           r.rodata_end);
+                for (std::size_t i = 0; i < r.jump_tables.size(); ++i) {
+                    fmt::print("{} {}", i == 0U ? "" : ",", r.jump_tables[i]);
+                }
+                fmt::print("\n");
+            }
+            for (const auto& note : r.notes) {
+                fmt::print("Note:     {}\n", note);
+            }
             fmt::print("New syms: {}", r.added_symbols.size());
             if (!r.added_cross_symbols.empty()) {
                 fmt::print(" (+{} cross-module)", r.added_cross_symbols.size());
