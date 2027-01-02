@@ -99,6 +99,7 @@ add_library(psd_core STATIC
     src/disc/exe_diff.cpp
     src/disc/exe_link.cpp
     src/disc/exe_build.cpp
+    src/disc/exe_settle.cpp
     src/disc/exe_tools.cpp
     src/disc/manifest.cpp
     src/disc/extractor.cpp
@@ -133,6 +134,7 @@ add_executable(psd_tests
     tests/test_link_pack.cpp
     tests/test_build_config.cpp
     tests/test_exe_tools.cpp
+    tests/test_settle.cpp
     tests/test_protected_ranges.cpp
     tests/test_manifest.cpp
     tests/test_extractor.cpp

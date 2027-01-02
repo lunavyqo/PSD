@@ -87,6 +87,14 @@ struct ScaffoldSliceReport {
     std::vector<std::string> added_symbols;
     std::vector<std::string> added_cross_symbols;
     std::vector<std::string> added_relocs;
+    // The .rodata range the file owns after jump tables were added to it.
+    std::string rodata_section;
+    std::uint32_t rodata_start = 0;
+    std::uint32_t rodata_end = 0;
+    // One line per jump table set up, such as "0x80066020 (7 entries)".
+    std::vector<std::string> jump_tables;
+    // Setup that was left out or may need a manual change.
+    std::vector<std::string> notes;
     bool wrote_stub = false;
     bool extended_existing = false;
 };

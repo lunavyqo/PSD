@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -89,6 +90,39 @@ struct DelinkCodeRange {
 // Read the code ranges each source file owns in delinks.txt. Files that own
 // only data are left out.
 [[nodiscard]] Result<std::vector<DelinkCodeRange>> load_delink_code_ranges(const std::filesystem::path& path);
+
+struct DelinkSpan {
+    // Section name as PSYQ objects spell it.
+    std::string section;
+    std::uint32_t start = 0;
+    std::uint32_t end = 0;
+};
+
+// Where one module's sections and symbols live once linked.
+struct DelinkLayout {
+    std::uint32_t base = 0;
+    std::optional<std::uint32_t> gp;
+    std::vector<std::uint8_t> image;
+    // Bytes before the image in the module's file.
+    std::size_t header = 0;
+    std::vector<DelinkSpan> sections;
+    // Spans owned by the requested file.
+    std::vector<DelinkSpan> file;
+    // Global symbols inside the module's sections.
+    std::map<std::string, std::uint32_t> symbols;
+    // Global symbols of other modules that this module's relocations use.
+    std::map<std::string, std::uint32_t> imports;
+    // Further symbols of the modules this one links against, which a compiled
+    // object may use although no relocation in relocs.txt does.
+    std::map<std::string, std::uint32_t> available;
+    // Final address of each relocation inside the requested file.
+    std::map<std::uint32_t, std::uint32_t> targets;
+};
+
+// Read the layout of one module. `file` names a source file in delinks.txt
+// and may be empty.
+[[nodiscard]] Result<DelinkLayout> load_delink_layout(const std::vector<DelinkModuleSpec>& modules,
+                                                      std::string_view module, std::string_view file);
 
 // Split linked images into relocatable PSYQ object files. delinks.txt names
 // the module sections and the source file that owns each range. symbols.txt

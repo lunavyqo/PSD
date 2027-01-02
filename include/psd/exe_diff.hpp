@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,9 @@ struct ObjDiff {
     std::vector<ObjDiffSection> sections;
     std::size_t matched = 0;
     std::size_t total = 0;
+    // Outcome of checking relocation differences against linked addresses.
+    // Empty when that check did not run.
+    std::string link_note;
 };
 
 struct ObjDiffOptions {
@@ -59,6 +63,15 @@ struct ObjDiffOptions {
 // of the function as different.
 [[nodiscard]] Result<ObjDiff> diff_psyq_objects(const PsyqObject& target, const PsyqObject& compiled,
                                                 const ObjDiffOptions& options);
+
+// Pair instructions by position when every difference lies in a relocation.
+// Each difference is marked Reloc. Space counted only for common symbols is
+// left out. Returns nothing when sizes or instructions differ.
+[[nodiscard]] std::optional<ObjDiff> diff_relocs_only(const PsyqObject& target, const PsyqObject& compiled,
+                                                      const ObjDiffOptions& options);
+
+// Mark every instruction of a diff as equal.
+void accept_obj_diff(ObjDiff& diff);
 
 [[nodiscard]] std::string format_obj_diff(const ObjDiff& diff, int context);
 [[nodiscard]] std::string format_obj_diff_json(const ObjDiff& diff);

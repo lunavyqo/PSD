@@ -780,6 +780,15 @@ Result<std::vector<ExeLinkResult>> link_exe_modules(const ExeLinkRequest& reques
         if (!plan) {
             return Error{job.name + ": " + plan.message()};
         }
+        if (const auto imports = request.imports.find(job.name); imports != request.imports.end()) {
+            auto& text = plan.value().text;
+            if (!text.empty() && text.back() != '\n') {
+                text += "\r\n";
+            }
+            for (const auto& [name, address] : imports->second) {
+                text += fmt::format("{} equ ${:08X}\r\n", name, address);
+            }
+        }
         for (std::size_t index = 0; index < request.overrides.size(); ++index) {
             bool unmatched = false;
             for (const auto missed : plan.value().unmatched) {

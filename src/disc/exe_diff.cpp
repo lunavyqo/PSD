@@ -663,7 +663,141 @@ std::string render_line(char marker, const ObjDiffSide& side, std::string_view t
     return line;
 }
 
+bool single_reloc(const Insn& insn) {
+    return insn.relocs.empty() || (insn.relocs.size() == 1U && insn.relocs.front().offset == insn.offset &&
+                                   insn.relocs.front().kind != PsyqRelocKind::Other);
+}
+
+bool reloc_difference(const Insn& left, const Insn& right) {
+    if (left.tail || right.tail || left.opcode == ".space" || right.opcode == ".space") {
+        return false;
+    }
+    if ((left.relocs.empty() && right.relocs.empty()) || !single_reloc(left) || !single_reloc(right)) {
+        return false;
+    }
+    std::uint32_t mask = 0xFFFFFFFFU;
+    narrow_mask(mask, left);
+    narrow_mask(mask, right);
+    return (left.word & mask) == (right.word & mask);
+}
+
+// Section size without the space counted for common symbols.
+std::uint32_t own_limit(const PsyqObject& object, const PsyqSection& section) {
+    for (const auto& common : object.commons) {
+        if (common.section_id == section.id) {
+            return common.section_size;
+        }
+    }
+    return section_limit(section);
+}
+
+bool pair_by_position(ObjDiffSection& section, const std::vector<Insn>& left, const std::vector<Insn>& right) {
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        ObjDiffInsn insn;
+        if (!insn_equal(left[index], right[index])) {
+            if (!reloc_difference(left[index], right[index])) {
+                return false;
+            }
+            insn.kind = ObjDiffKind::Reloc;
+        }
+        insn.target = side_from(left[index]);
+        insn.compiled = side_from(right[index]);
+        section.instructions.push_back(std::move(insn));
+    }
+    count_section(section);
+    return true;
+}
+
 }  // namespace
+
+std::optional<ObjDiff> diff_relocs_only(const PsyqObject& target, const PsyqObject& compiled,
+                                        const ObjDiffOptions& options) {
+    ObjDiff diff;
+    diff.target_name = options.target_name.empty() ? std::string("target") : options.target_name;
+    diff.compiled_name = options.compiled_name.empty() ? std::string("compiled") : options.compiled_name;
+
+    if (!options.symbol.empty()) {
+        const auto target_symbol = require_symbol(target, options.symbol, diff.target_name);
+        const auto compiled_symbol = require_symbol(compiled, options.symbol, diff.compiled_name);
+        if (!target_symbol || !compiled_symbol) {
+            return std::nullopt;
+        }
+        const auto* target_section = section_by_id(target, target_symbol.value()->section_id);
+        const auto* compiled_section = section_by_id(compiled, compiled_symbol.value()->section_id);
+        if (target_section == nullptr || compiled_section == nullptr ||
+            canonical_section_name(target_section->name) != canonical_section_name(compiled_section->name)) {
+            return std::nullopt;
+        }
+        const auto target_span = symbol_span(target, *target_symbol.value(), diff.target_name);
+        const auto compiled_span = symbol_span(compiled, *compiled_symbol.value(), diff.compiled_name);
+        // Linked bytes can only be compared where the symbol keeps its place.
+        if (!target_span || !compiled_span || target_span.value() != compiled_span.value()) {
+            return std::nullopt;
+        }
+        const auto [begin, end] = target_span.value();
+        ObjDiffSection section;
+        section.name = target_section->name;
+        section.symbol = options.symbol;
+        if (!pair_by_position(section, insns_between(target, *target_section, begin, end),
+                              insns_between(compiled, *compiled_section, begin, end))) {
+            return std::nullopt;
+        }
+        diff.sections.push_back(std::move(section));
+    } else {
+        for (const auto& section : target.sections) {
+            const PsyqSection* other = nullptr;
+            for (const auto& candidate : compiled.sections) {
+                if (canonical_section_name(candidate.name) == canonical_section_name(section.name)) {
+                    other = &candidate;
+                    break;
+                }
+            }
+            if (other == nullptr || own_limit(target, section) != own_limit(compiled, *other) ||
+                section.bytes.size() != other->bytes.size()) {
+                return std::nullopt;
+            }
+            ObjDiffSection paired;
+            paired.name = section.name;
+            if (!pair_by_position(paired, insns_between(target, section, 0, own_limit(target, section)),
+                                  insns_between(compiled, *other, 0, own_limit(compiled, *other)))) {
+                return std::nullopt;
+            }
+            diff.sections.push_back(std::move(paired));
+        }
+        for (const auto& section : compiled.sections) {
+            const bool shared = std::any_of(target.sections.begin(), target.sections.end(), [&](const PsyqSection& s) {
+                return canonical_section_name(s.name) == canonical_section_name(section.name);
+            });
+            const bool commons = std::any_of(compiled.commons.begin(), compiled.commons.end(),
+                                             [&](const PsyqCommon& c) { return c.section_id == section.id; });
+            if (!shared && !(commons && own_limit(compiled, section) == 0U)) {
+                return std::nullopt;
+            }
+        }
+    }
+    for (const auto& section : diff.sections) {
+        diff.matched += section.matched;
+        diff.total += section.total;
+    }
+    return diff;
+}
+
+void accept_obj_diff(ObjDiff& diff) {
+    diff.match = true;
+    diff.matched = 0;
+    diff.total = 0;
+    for (auto& section : diff.sections) {
+        for (auto& insn : section.instructions) {
+            insn.kind = ObjDiffKind::Equal;
+        }
+        count_section(section);
+        diff.matched += section.matched;
+        diff.total += section.total;
+    }
+}
 
 double obj_diff_percent(std::size_t matched, std::size_t total) {
     if (total == 0U) {
@@ -843,6 +977,9 @@ std::string format_obj_diff(const ObjDiff& diff, int context) {
         }
     }
     out += fmt::format("{}/{} instructions match ({:.1f}%)\n", diff.matched, diff.total, obj_diff_percent(diff.matched, diff.total));
+    if (!diff.link_note.empty()) {
+        out += "[link] " + diff.link_note + "\n";
+    }
     if (diff.match) {
         out += "exact match\n";
     }
@@ -874,6 +1011,9 @@ std::string format_obj_diff_json(const ObjDiff& diff) {
             item["instructions"].push_back(std::move(line));
         }
         root["sections"].push_back(std::move(item));
+    }
+    if (!diff.link_note.empty()) {
+        root["link"] = diff.link_note;
     }
     return root.dump();
 }

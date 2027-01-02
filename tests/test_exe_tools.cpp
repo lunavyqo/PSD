@@ -29,7 +29,197 @@ void write_u32(std::vector<std::uint8_t>& buf, std::size_t off, std::uint32_t va
     buf[off + 3U] = static_cast<std::uint8_t>((value >> 24U) & 0xFFU);
 }
 
+std::string read_text(const std::filesystem::path& path) {
+    const auto bytes = psd::test::must(psd::read_binary_file(path));
+    return std::string(bytes.begin(), bytes.end());
+}
+
+bool has(const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; }
+
+std::uint32_t jump_to(std::uint32_t addr) { return 0x08000000U | ((addr >> 2U) & 0x03FFFFFFU); }
+
+// Four 0x40-byte functions at 0x80010100. The first three switch on a
+// five-entry table at the given .rodata offsets.
+void stage_switches(const std::filesystem::path& dir, const std::vector<std::uint32_t>& tables) {
+    std::vector<std::uint8_t> bin(0x300, 0);
+    std::string functions;
+    const char* names[] = {"80010100", "80010140", "80010180", "800101C0"};
+    for (std::uint32_t i = 0; i < 4U; ++i) {
+        const std::uint32_t f = 0x80010100U + i * 0x40U;
+        const std::size_t at = 0x100U + i * 0x40U;
+        functions += std::string(names[i]) + " 00000040 func_" + names[i] + "\n";
+        std::vector<std::uint32_t> code(16, 0U);
+        if (i < tables.size()) {
+            code = {0x2C820005U, 0x1040000AU, 0x00041080U, 0x3C018001U, 0x00220821U, 0x8C220000U | tables[i],
+                    0U,          0x00400008U, 0U,          jump_to(f + 0x30U), 0U, 0U, 0U, 0U, 0U, 0U};
+            for (std::uint32_t k = 0; k < 5U; ++k) {
+                write_u32(bin, tables[i] + k * 4U, f + (k < 2U ? 0x24U : 0x30U));
+            }
+        } else {
+            code[0] = 0x3C028002U;  // lui $v0, 0x8002
+            code[1] = 0x8C428000U;  // lw $v0, -0x8000($v0): between .text and .bss
+            code[2] = jump_to(f + 0x30U);
+        }
+        code[12] = 0x03E00008U;
+        for (std::size_t k = 0; k < code.size(); ++k) {
+            write_u32(bin, at + k * 4U, code[k]);
+        }
+    }
+    psd::test::must(psd::write_binary_file(dir / "mod.bin", bin));
+    write_text(dir / "asm" / "mod.bin" / "functions.txt", functions);
+    write_text(dir / "delinks.txt",
+               ".rodata start:0x80010000 end:0x80010100 kind:rodata align:4\n"
+               ".text start:0x80010100 end:0x80010300 kind:code align:4\n"
+               ".bss start:0x80020000 end:0x80020010 kind:bss align:4\n");
+    write_text(dir / "symbols.txt", "");
+    write_text(dir / "relocs.txt", "");
+    write_text(dir / "build.json", R"({
+  "output": "build",
+  "modules": [
+    {
+      "name": "mod",
+      "object": "mod.bin",
+      "delinks": "delinks.txt",
+      "symbols": "symbols.txt",
+      "relocs": "relocs.txt",
+      "base": "0x80010000",
+      "sources": []
+    }
+  ]
+}
+)");
+}
+
+psd::ScaffoldSliceReport slice_one(const std::filesystem::path& dir, std::uint32_t start, bool no_extend = false) {
+    psd::ScaffoldSliceRequest req;
+    req.manifest = dir / "build.json";
+    req.module = "mod";
+    req.start = start;
+    req.count = 1;
+    req.no_extend = no_extend;
+    return psd::test::must(psd::scaffold_slice(req));
+}
+
+void delink_all(const std::filesystem::path& dir) {
+    auto options = psd::test::must(psd::load_delink_config(dir / "build.json"));
+    options.output = dir / "out";
+    psd::test::must(psd::delink(options));
+}
+
 }  // namespace
+
+TEST_CASE("exe slice relocates jumps inside a function and skips fixed RAM") {
+    const auto dir = psd::test::make_temp_dir("exe-slice-jumps");
+    stage_switches(dir, {});
+    write_text(dir / "include" / "types.h", "");
+    write_text(dir / "include" / "mod.h", "");
+    const auto rep = slice_one(dir, 0x80010100U);
+    CHECK(rep.added_relocs ==
+          std::vector<std::string>{"from:0x80010108 kind:jump to:0x80010100 add:0x30 module:mod"});
+    CHECK(rep.added_symbols.size() == 1U);
+    CHECK(rep.rodata_section.empty());
+    CHECK(read_text(dir / "src" / "mod" / "mod_80010100.c").rfind("#include \"types.h\"\n#include \"mod.h\"\n\n", 0) == 0U);
+    delink_all(dir);
+
+    write_text(dir / "include" / "common.h", "");
+    write_text(dir / "include" / "ram.h", "#define WORK_RAM ((int *)0x80018000)\n");
+    slice_one(dir, 0x80010180U);
+    CHECK(read_text(dir / "src" / "mod" / "mod_80010180.c").rfind("#include \"common.h\"\n", 0) == 0U);
+
+    psd::FunctionContextRequest context;
+    context.manifest = dir / "build.json";
+    context.module = "mod";
+    context.start = 0x80010100U;
+    const auto text = psd::test::must(psd::build_function_context(context)).markdown;
+    CHECK(has(text, "WORK_RAM"));
+    CHECK_FALSE(has(text, "0x80010130"));
+}
+
+TEST_CASE("exe slice sets up jump tables and joins them across neighbors") {
+    const auto dir = psd::test::make_temp_dir("exe-slice-tables");
+    stage_switches(dir, {0x00U, 0x18U, 0x2CU});
+
+    auto rep = slice_one(dir, 0x80010140U);
+    CHECK(rep.rodata_section == ".rodata");
+    CHECK(rep.rodata_start == 0x80010018U);
+    CHECK(rep.rodata_end == 0x8001002CU);
+    CHECK(rep.jump_tables == std::vector<std::string>{"0x80010018 (5 entries)"});
+    CHECK(rep.notes.empty());
+    CHECK(has(read_text(dir / "delinks.txt"),
+              "src/mod/mod_80010140.c:\n    .rodata start:0x80010018 end:0x8001002C\n"
+              "    .text start:0x80010140 end:0x80010180\n"));
+    CHECK(has(read_text(dir / "symbols.txt"), "D_80010018 kind:data(word[5]) addr:0x80010018\n"));
+    const auto relocs = read_text(dir / "relocs.txt");
+    CHECK(has(relocs, "from:0x80010018 kind:word to:0x80010140 add:0x24 module:mod\n"));
+    CHECK(has(relocs, "from:0x80010028 kind:word to:0x80010140 add:0x30 module:mod\n"));
+    CHECK(has(relocs, "from:0x8001014C kind:hi to:0x80010018 module:mod\n"));
+    CHECK(has(relocs, "from:0x80010154 kind:lo to:0x80010018 module:mod\n"));
+
+    // The table before it fits once alignment padding is included.
+    rep = slice_one(dir, 0x80010100U);
+    CHECK(rep.extended_existing);
+    CHECK(rep.rodata_start == 0x80010000U);
+    CHECK(rep.rodata_end == 0x8001002CU);
+    CHECK(has(read_text(dir / "delinks.txt"), "    .rodata start:0x80010000 end:0x8001002C\n"));
+
+    // The table after it is not aligned for this file.
+    psd::ScaffoldSliceRequest named;
+    named.manifest = dir / "build.json";
+    named.module = "mod";
+    named.start = 0x80010180U;
+    named.count = 1;
+    named.source_file = "src/mod/mod_80010140.c";
+    named.dry_run = true;
+    rep = psd::test::must(psd::scaffold_slice(named));
+    CHECK(rep.extended_existing);
+    CHECK(rep.rodata_section.empty());
+    REQUIRE(rep.notes.size() == 1U);
+    CHECK(has(rep.notes[0], "jump tables not set up"));
+
+    rep = slice_one(dir, 0x80010180U);
+    CHECK_FALSE(rep.extended_existing);
+    CHECK(rep.rodata_start == 0x8001002CU);
+    REQUIRE(rep.notes.size() == 1U);
+    CHECK(has(rep.notes[0], "kept separate from src/mod/mod_80010140.c"));
+    delink_all(dir);
+
+    psd::FunctionContextRequest context;
+    context.manifest = dir / "build.json";
+    context.module = "mod";
+    context.start = 0x80010100U;
+    const auto text = psd::test::must(psd::build_function_context(context)).markdown;
+    CHECK(has(text, "`0x80010000`, 5 entries, used by the jump at `0x8001011C`: [0-1] 80010124 [2-4] 80010130\n"));
+    CHECK_FALSE(has(text, "Referenced Symbols"));
+}
+
+TEST_CASE("exe slice and merge respect other owners of .rodata") {
+    const auto dir = psd::test::make_temp_dir("exe-slice-tables-merge");
+    stage_switches(dir, {0x00U, 0x18U, 0x2CU});
+    slice_one(dir, 0x80010100U, true);
+    slice_one(dir, 0x80010140U, true);
+    slice_one(dir, 0x80010180U, true);
+    slice_one(dir, 0x800101C0U, true);
+    psd::MergeSlicesRequest merge;
+    merge.manifest = dir / "build.json";
+    const auto runs = psd::test::must(psd::merge_slices(merge)).modules[0].runs;
+    REQUIRE(runs.size() == 2U);
+    CHECK(runs[0].absorbed_files == std::vector<std::string>{"src/mod/mod_80010140.c"});
+    CHECK(runs[1].absorbed_files == std::vector<std::string>{"src/mod/mod_800101C0.c"});
+
+    const auto other = psd::test::make_temp_dir("exe-slice-tables-taken");
+    stage_switches(other, {0x00U, 0x18U});
+    write_text(other / "delinks.txt", read_text(other / "delinks.txt") +
+                                          "src/mod/data.c:\n    .rodata start:0x80010000 end:0x80010010\n");
+    auto rep = slice_one(other, 0x80010100U);
+    CHECK(rep.rodata_section.empty());
+    REQUIRE(rep.notes.size() == 1U);
+    CHECK(has(rep.notes[0], "overlap .rodata of src/mod/data.c"));
+
+    write_text(other / "do-not-touch-ranges.txt", "mod 0x80010018 0x14\n");
+    rep = slice_one(other, 0x80010140U);
+    CHECK(rep.rodata_section.empty());
+    CHECK_FALSE(has(read_text(other / "relocs.txt"), "kind:word"));
+}
 
 TEST_CASE("exe slice scans MIPS relocs and scaffolds sorted delinks, symbols, relocs, and stub") {
     const auto dir = psd::test::make_temp_dir("exe-slice");

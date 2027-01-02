@@ -40,9 +40,20 @@ struct PsyqSection {
     std::vector<PsyqRelocation> relocs;
 };
 
+// A common (xbss) symbol. The linker places it, or binds it to a definition
+// of the same name in another object.
+struct PsyqCommon {
+    std::string name;
+    int section_id = -1;
+    std::uint32_t size = 0;
+    // Size of the section without the space counted for common symbols.
+    std::uint32_t section_size = 0;
+};
+
 struct PsyqObject {
     std::vector<PsyqSection> sections;
     std::vector<PsyqSymbol> symbols;
+    std::vector<PsyqCommon> commons;
 };
 
 // Read a PsyQ LNK version 2 object: section dictionary, section bytes, symbol
