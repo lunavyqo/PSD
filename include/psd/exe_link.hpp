@@ -32,6 +32,8 @@ struct LinkOverride {
     std::string object;
 };
 
+using LinkImports = std::map<std::string, std::uint32_t>;
+
 struct AppliedOverride {
     std::string original;
     std::string written;
@@ -53,6 +55,8 @@ struct ExeLinkRequest {
     // Directory of an earlier delink. Each module's <name>.lnk is linked from
     // here, so a build does not delink the same modules a second time.
     std::filesystem::path prepared;
+    // Extra absolute symbols per module, added to that module's linker script.
+    std::map<std::string, LinkImports> imports;
     bool force_raw = false;
     std::optional<std::uint32_t> raw_base;
     int jobs = 0;

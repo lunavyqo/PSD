@@ -2285,6 +2285,144 @@ Result<std::vector<DelinkCodeRange>> load_delink_code_ranges(const std::filesyst
     return ranges;
 }
 
+Result<DelinkLayout> load_delink_layout(const std::vector<DelinkModuleSpec>& modules, std::string_view name,
+                                        std::string_view file) {
+    const auto key = [](std::string_view path) {
+        DelinkFile entry;
+        entry.name = std::string(path);
+        auto out = object_script_path(entry);
+        while (out.rfind("./", 0) == 0) {
+            out.erase(0, 2U);
+        }
+        return out;
+    };
+    const DelinkModuleSpec* spec = nullptr;
+    for (const auto& candidate : modules) {
+        if (candidate.name == name) {
+            spec = &candidate;
+        }
+    }
+    if (spec == nullptr) {
+        return Error{"unknown module " + std::string(name)};
+    }
+    PSD_TRY_ASSIGN(image, load_image(*spec));
+    PSD_TRY_ASSIGN(delinks, parse_delinks(spec->delinks));
+    PSD_TRY_ASSIGN(symbols, parse_symbols(spec->symbols));
+    PSD_TRY_ASSIGN(relocs, parse_relocs(spec->relocs));
+    PSD_TRY_ASSIGN(raw, read_binary_file(spec->binary));
+
+    DelinkLayout layout;
+    layout.base = image.base;
+    if (image.gp_known) {
+        layout.gp = image.gp;
+    }
+    layout.image = std::move(image.bytes);
+    const auto is_exe = [](const std::vector<std::uint8_t>& bytes) {
+        return bytes.size() >= 8U && std::memcmp(bytes.data(), "PS-X EXE", 8U) == 0;
+    };
+    const bool exe = is_exe(raw);
+    layout.header = exe ? 0x800U : 0U;
+    for (const auto& section : delinks.sections) {
+        layout.sections.push_back(DelinkSpan{psyq_section_name(section.name), section.start, section.end});
+    }
+    if (!file.empty()) {
+        const auto wanted = key(file);
+        for (const auto& entry : delinks.files) {
+            if (key(entry.name) == wanted) {
+                for (const auto& section : entry.sections) {
+                    layout.file.push_back(DelinkSpan{psyq_section_name(section.name), section.start, section.end});
+                }
+            }
+        }
+        if (layout.file.empty()) {
+            return Error{std::string(file) + " is not listed in " + path_to_utf8(spec->delinks)};
+        }
+    }
+    std::set<std::string> defined;
+    for (const auto& symbol : symbols) {
+        if (symbol.local) {
+            continue;
+        }
+        defined.insert(symbol.name);
+        if (address_in_sections(delinks.sections, symbol.address)) {
+            layout.symbols.emplace(symbol.name, symbol.address);
+        }
+    }
+
+    std::set<std::string> used;
+    for (const auto& reloc : relocs) {
+        if (reloc.module != spec->name) {
+            used.insert(reloc.module);
+        }
+        for (const auto& span : layout.file) {
+            if (reloc.from >= span.start && reloc.from < span.end) {
+                layout.targets[reloc.from] = absolute_address(reloc.to, reloc.addend);
+            }
+        }
+    }
+
+    std::set<std::string> ambiguous;
+    for (const auto& other : modules) {
+        if (other.name == spec->name) {
+            continue;
+        }
+        const bool referenced = used.find(other.name) != used.end();
+        // An overlay that lists no cross-module relocation may still call
+        // into the executable it is loaded beside.
+        if (!referenced && (exe || !used.empty())) {
+            continue;
+        }
+        if (!referenced) {
+            PSD_TRY_ASSIGN(other_raw, read_binary_file(other.binary));
+            if (!is_exe(other_raw)) {
+                continue;
+            }
+        }
+        PSD_TRY_ASSIGN(other_delinks, parse_delinks(other.delinks));
+        bool overlap = false;
+        for (const auto& a : delinks.sections) {
+            for (const auto& b : other_delinks.sections) {
+                overlap = overlap || ranges_overlap(a.start, a.end, b.start, b.end);
+            }
+        }
+        if (!referenced && overlap) {
+            continue;
+        }
+        PSD_TRY_ASSIGN(other_symbols, parse_symbols(other.symbols));
+        std::map<std::uint32_t, std::vector<std::size_t>> other_at;
+        for (std::size_t index = 0; index < other_symbols.size(); ++index) {
+            other_at[other_symbols[index].address].push_back(index);
+        }
+        for (const auto& reloc : relocs) {
+            if (reloc.module != other.name) {
+                continue;
+            }
+            const auto* target = symbol_at(other_symbols, other_at, reloc.to);
+            if (target != nullptr && defined.find(target->name) == defined.end()) {
+                layout.imports.emplace(target->name, target->address);
+            }
+        }
+        for (const auto& symbol : other_symbols) {
+            if (symbol.local || defined.find(symbol.name) != defined.end() ||
+                !address_in_sections(other_delinks.sections, symbol.address)) {
+                continue;
+            }
+            const auto [placed, inserted] = layout.available.emplace(symbol.name, symbol.address);
+            if (!inserted && placed->second != symbol.address) {
+                ambiguous.insert(symbol.name);
+            }
+        }
+    }
+    for (const auto& symbol : ambiguous) {
+        layout.available.erase(symbol);
+    }
+    for (const auto& [symbol, address] : layout.imports) {
+        (void)address;
+        layout.available.erase(symbol);
+    }
+    return layout;
+}
+
 Result<DelinkOptions> load_delink_config(const std::filesystem::path& path) {
     const auto text = read_text(path);
     if (!text) {

@@ -1,6 +1,7 @@
 #include "psd/exe_build.hpp"
 
 #include "psd/exe_diff.hpp"
+#include "psd/exe_settle.hpp"
 #include "psd/psx_exe.hpp"
 #include "psd/sha256.hpp"
 #include "psd/util.hpp"
@@ -2292,7 +2293,8 @@ Result<void> save_build_cache(const std::filesystem::path& path, const std::vect
 }
 
 Result<std::string> compute_module_link_signature(const std::filesystem::path& delink_dir, const BuildModule& module,
-                                                  bool raw, const std::vector<LinkOverride>& overrides) {
+                                                  bool raw, const std::vector<LinkOverride>& overrides,
+                                                  const LinkImports& imports) {
     const auto script_path = delink_dir / (module.spec.name + ".lnk");
     const auto script_bytes = read_binary_file(script_path);
     if (!script_bytes) {
@@ -2369,6 +2371,9 @@ Result<std::string> compute_module_link_signature(const std::filesystem::path& d
         digest_input += sha256_bytes(obj_bytes.value());
         digest_input.push_back('\n');
     }
+    for (const auto& [name, address] : imports) {
+        digest_input += fmt::format("imp:{}={:08x}\n", name, address);
+    }
 
     return sha256_bytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(digest_input.data()),
                                                       digest_input.size()));
@@ -2440,6 +2445,7 @@ Result<BuildReport> build_modules(const BuildRequest& request) {
         std::filesystem::path output;
         bool raw = false;
         std::vector<LinkOverride> overrides;
+        LinkImports imports;
         BuiltModule built;
         std::string link_signature;
         bool link_cached = false;
@@ -2698,7 +2704,9 @@ Result<BuildReport> build_modules(const BuildRequest& request) {
     std::vector<std::size_t> link_needed;
     for (std::size_t idx = 0; idx < prepared.size(); ++idx) {
         auto& item = prepared[idx];
-        auto sig = compute_module_link_signature(delink_options.output, item.module, item.raw, item.overrides);
+        item.imports = find_link_imports(delink_options.modules, item.module.spec.name, item.overrides);
+        auto sig = compute_module_link_signature(delink_options.output, item.module, item.raw, item.overrides,
+                                                 item.imports);
         if (!sig) {
             return sig.error();
         }
@@ -2736,6 +2744,9 @@ Result<BuildReport> build_modules(const BuildRequest& request) {
             const auto& item = prepared[idx];
             link.modules.push_back(item.module.spec);
             link.overrides.insert(link.overrides.end(), item.overrides.begin(), item.overrides.end());
+            if (!item.imports.empty()) {
+                link.imports[item.module.spec.name] = item.imports;
+            }
         }
         auto linked = link_exe_modules(link);
         if (!linked) {

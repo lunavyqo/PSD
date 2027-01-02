@@ -1,5 +1,6 @@
 #include "psd/exe_tools.hpp"
 
+#include "psd/exe_settle.hpp"
 #include "psd/psx_exe.hpp"
 #include "psd/psyq_obj.hpp"
 #include "psd/util.hpp"
@@ -1522,6 +1523,16 @@ Result<CheckUnitReport> check_unit(const CheckUnitRequest& request) {
     diff_opts.target_name = path_to_utf8(delink_obj.filename());
     diff_opts.compiled_name = path_to_utf8(compiled_obj.filename());
 
+    RelocCheck reloc_check;
+    for (const auto& mod : manifest.value().modules) {
+        reloc_check.modules.push_back(mod.spec);
+    }
+    reloc_check.module = matched_mod->spec.name;
+    reloc_check.file = matched_src->delink;
+    reloc_check.compiled = compiled_obj;
+    reloc_check.prepared = delink_dir;
+    reloc_check.options = diff_opts;
+
     if (request.probe) {
         std::vector<std::string> profiles = {""};
         for (const auto& prof : config.value().compilers) {
@@ -1562,12 +1573,14 @@ Result<CheckUnitReport> check_unit(const CheckUnitRequest& request) {
                     report.probe_rows.push_back(std::move(row));
                     continue;
                 }
-                const auto d = diff_psyq_objects(target_obj.value(), parsed.value(), diff_opts);
+                auto d = diff_psyq_objects(target_obj.value(), parsed.value(), diff_opts);
                 if (!d) {
                     row.error = d.message();
                     report.probe_rows.push_back(std::move(row));
                     continue;
                 }
+                reloc_check.compiled = probe_in.output;
+                settle_reloc_diffs(reloc_check, target_obj.value(), parsed.value(), d.value());
                 row.ok = true;
                 row.match = d.value().match;
                 row.matched = d.value().matched;
@@ -1601,18 +1614,38 @@ Result<CheckUnitReport> check_unit(const CheckUnitRequest& request) {
     if (!diff) {
         return diff.error();
     }
+    BuildRequest breq;
+    breq.manifest = manifest.value();
+    breq.config = request.config;
+    breq.show_diff = true;
+    breq.modules = {matched_mod->spec.name};
+
+    // With --verify the module build can serve as the link, so it runs once.
+    std::optional<BuildReport> early_build;
+    double early_seconds = 0.0;
+    if (request.verify && request.symbol.empty() && request.optimize.empty() && request.small_data.empty() &&
+        request.compiler.empty()) {
+        reloc_check.link = [&](const LinkOverride& only, const LinkImports& imports) -> Result<std::vector<std::uint8_t>> {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto built = build_modules(breq);
+            if (built && !built.value().modules.empty() && built.value().modules.front().match) {
+                early_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                early_build = std::move(built.value());
+                return read_binary_file(early_build->modules.front().output);
+            }
+            // Another file may be at fault, so judge this one alone.
+            return link_with_override(matched_mod->spec, delink_dir, only, imports);
+        };
+    }
+    settle_reloc_diffs(reloc_check, target_obj.value(), comp_obj.value(), diff.value());
     report.match = diff.value().match;
     report.diff = std::move(diff.value());
 
     if (request.verify && report.match) {
         const auto t_ver = std::chrono::steady_clock::now();
-        BuildRequest breq;
-        breq.manifest = manifest.value();
-        breq.config = request.config;
-        breq.show_diff = true;
-        breq.modules = {matched_mod->spec.name};
-        auto built = build_modules(breq);
-        report.verify_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ver).count();
+        auto built = early_build ? Result<BuildReport>(std::move(*early_build)) : build_modules(breq);
+        report.verify_seconds =
+            early_seconds + std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ver).count();
         if (!built) {
             return built.error();
         }

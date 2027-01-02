@@ -605,6 +605,11 @@ Result<PsyqObject> parse_psyq_object(std::span<const std::uint8_t> bytes) {
             symbol.value = 0;
             symbol.section_id = section_id;
             symbol.defined = true;
+            PsyqCommon common;
+            common.name = symbol.name;
+            common.section_id = section_id;
+            common.size = size;
+            object.commons.push_back(std::move(common));
             object.symbols.push_back(std::move(symbol));
             if (auto* section = take_section(object, names, section_id); section != nullptr && size > section->size) {
                 section->size = size;
@@ -727,6 +732,13 @@ Result<PsyqObject> parse_psyq_object(std::span<const std::uint8_t> bytes) {
     }
     if (!ended) {
         return Error{"PSYQ object is truncated"};
+    }
+    for (auto& common : object.commons) {
+        for (const auto& section : object.sections) {
+            if (section.id == common.section_id) {
+                common.section_size = static_cast<std::uint32_t>(section.bytes.size()) + bss_extra[section.id];
+            }
+        }
     }
     resolve_symbols(object);
     return object;
