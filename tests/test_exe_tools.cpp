@@ -319,3 +319,119 @@ TEST_CASE("exe context bundles disasm, Hex-Rays, interior offsets, transitive st
     CHECK(rep.markdown.find("func_80065AC0(\"sample\")") != std::string::npos);
     CHECK(rep.markdown.find("str \"hello!\"") != std::string::npos);
 }
+
+TEST_CASE("exe slice, merge, and context respect compiler ranges") {
+    const auto dir = psd::test::make_temp_dir("exe-ranges");
+    std::vector<std::uint8_t> bin(0x100, 0);
+    std::string functions;
+    for (std::uint32_t i = 0; i < 8U; ++i) {
+        write_u32(bin, i * 0x10U + 8U, 0x03E00008U);
+        const char* hex[] = {"80010000", "80010010", "80010020", "80010030", "80010040", "80010050", "80010060", "80010070"};
+        functions += std::string(hex[i]) + " 00000010 func_" + hex[i] + "\n";
+    }
+    psd::test::must(psd::write_binary_file(dir / "mod.bin", bin));
+    write_text(dir / "asm" / "mod.bin" / "functions.txt", functions);
+    write_text(dir / "delinks.txt",
+               ".text start:0x80010000 end:0x80010100 kind:code align:4\n"
+               "src/mod/a.c:\n"
+               "    .text start:0x80010000 end:0x80010010\n"
+               "src/mod/b.c:\n"
+               "    .text start:0x80010010 end:0x80010020\n"
+               "src/mod/c.c:\n"
+               "    .text start:0x80010020 end:0x80010030\n"
+               "src/mod/d.c:\n"
+               "    .text start:0x80010040 end:0x80010050\n"
+               "src/mod/e.c:\n"
+               "    .text start:0x80010050 end:0x80010060\n");
+    write_text(dir / "symbols.txt", "");
+    write_text(dir / "relocs.txt", "");
+    for (const char* name : {"a", "b", "c", "d", "e"}) {
+        write_text(dir / "src" / "mod" / (std::string(name) + ".c"), std::string("void ") + name + "(void) {}\n");
+    }
+    const auto manifest = [](const char* auto_merge) {
+        return std::string(R"({
+  "output": "build",
+  "optimize": "O2",
+  "small_data": "G8",
+  "modules": [
+    {
+      "name": "mod",
+      "object": "mod.bin",
+      "delinks": "delinks.txt",
+      "symbols": "symbols.txt",
+      "relocs": "relocs.txt",
+      "base": "0x80010000",
+      "compiler_ranges": [
+        { "start": "0x80010020", "end": "0x80010080", "compiler": "old", "optimize": "O3", "small_data": "G0", "note": "Library code.", "auto_merge": )") +
+               auto_merge + R"( }
+      ],
+      "sources": [
+        "src/mod/a.c",
+        "src/mod/b.c",
+        "src/mod/c.c",
+        "src/mod/d.c",
+        "src/mod/e.c"
+      ]
+    }
+  ]
+}
+)";
+    };
+
+    psd::MergeSlicesRequest merge;
+    merge.manifest = dir / "build.json";
+    psd::ScaffoldSliceRequest slice;
+    slice.manifest = dir / "build.json";
+    slice.module = "mod";
+    slice.start = 0x80010030U;
+    slice.count = 1;
+    slice.dry_run = true;
+    psd::FunctionContextRequest context;
+    context.manifest = dir / "build.json";
+    context.module = "mod";
+    context.start = 0x80010030U;
+
+    write_text(dir / "build.json", manifest("true"));
+    auto runs = psd::test::must(psd::merge_slices(merge)).modules[0].runs;
+    REQUIRE(runs.size() == 2U);
+    CHECK(runs[0].keep_file == "src/mod/a.c");
+    CHECK(runs[0].absorbed_files == std::vector<std::string>{"src/mod/b.c"});
+    CHECK(runs[1].keep_file == "src/mod/d.c");
+    auto report = psd::test::must(psd::scaffold_slice(slice));
+    CHECK(report.extended_existing);
+    CHECK(report.settings == "old -O3 -G0");
+
+    auto across = slice;
+    across.start = 0x80010060U;
+    across.end = 0x80010090U;
+    across.count = 0;
+    CHECK_FALSE(psd::scaffold_slice(across).ok());
+
+    write_text(dir / "build.json", manifest("false"));
+    runs = psd::test::must(psd::merge_slices(merge)).modules[0].runs;
+    REQUIRE(runs.size() == 1U);
+    CHECK(runs[0].keep_file == "src/mod/a.c");
+
+    auto text = psd::test::must(psd::build_function_context(context)).markdown;
+    CHECK(text.find("new slice `src/mod/mod_80010030.c`, next to `src/mod/c.c`") != std::string::npos);
+    CHECK(text.find("`old -O3 -G0` from compiler range [0x80010020, 0x80010080)") != std::string::npos);
+    CHECK(text.find("**Inlining:**") != std::string::npos);
+    CHECK(text.find("**Note:** Library code.") != std::string::npos);
+
+    context.start = 0x80010000U;
+    text = psd::test::must(psd::build_function_context(context)).markdown;
+    CHECK(text.find("**Compiler:** `default -O2 -G8`\n") != std::string::npos);
+    CHECK(text.find("**Note:**") == std::string::npos);
+
+    auto chosen = slice;
+    chosen.source_file = "src/mod/c.c";
+    CHECK(psd::test::must(psd::scaffold_slice(chosen)).extended_existing);
+
+    slice.dry_run = false;
+    report = psd::test::must(psd::scaffold_slice(slice));
+    CHECK_FALSE(report.extended_existing);
+    CHECK(report.source_file == "src/mod/mod_80010030.c");
+    const auto written = psd::test::must(psd::read_binary_file(dir / "build.json"));
+    const std::string after(written.begin(), written.end());
+    CHECK(after.find("        \"src/mod/c.c\",\n        \"src/mod/mod_80010030.c\",\n") != std::string::npos);
+}

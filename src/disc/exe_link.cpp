@@ -727,6 +727,7 @@ Result<std::vector<ExeLinkResult>> link_exe_modules(const ExeLinkRequest& reques
         } else {
             for (std::size_t index = 0; index < request.modules.size(); ++index) {
                 const auto& spec = request.modules[index];
+                PSD_TRY(check_protected_ranges(spec));
                 const auto target_dir = isolate_jobs ? (work.path / ("mod_" + std::to_string(index))) : work.path;
                 const auto imported = import_script(request.prepared / (spec.name + ".lnk"), target_dir);
                 if (!imported) {

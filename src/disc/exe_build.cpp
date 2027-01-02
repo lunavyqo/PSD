@@ -932,7 +932,7 @@ std::set<std::string> defines_from_flags(std::string_view flags) {
             end = flags.size();
         }
         const auto line = flags.substr(cursor, end - cursor);
-        if (line == "-O1" || line == "-O2") {
+        if (line == "-O1" || line == "-O2" || line == "-O3") {
             defines.insert("__OPTIMIZE__");
         } else if (line.size() > 2U && line[0] == '-' && line[1] == 'D') {
             const auto body = line.substr(2);
@@ -1300,7 +1300,10 @@ Result<std::string> canonical_optimize(std::string_view text) {
     if (lower == "o2" || lower == "-o2" || lower == "2") {
         return std::string("-O2");
     }
-    return Error{"optimize must be O0, O1, or O2"};
+    if (lower == "o3" || lower == "-o3" || lower == "3") {
+        return std::string("-O3");
+    }
+    return Error{"optimize must be O0, O1, O2, or O3"};
 }
 
 Result<std::string> canonical_small_data(std::string_view text) {
@@ -1518,7 +1521,7 @@ Result<CompilePlan> plan_compile(const ResolvedCompiler& compiler, const Compile
     plan.tools = compiler.root;
     std::vector<std::string> defines = {"-D__GNUC__=2", "-Dpsx",        "-D__psx__", "-Dmips",
                                         "-D__mips__",   "-D_MIPSEL",    "-D__CHAR_UNSIGNED__", "-DLANGUAGE_C"};
-    if (optimize.value() == "-O1" || optimize.value() == "-O2") {
+    if (optimize.value() == "-O1" || optimize.value() == "-O2" || optimize.value() == "-O3") {
         defines.emplace_back("-D__OPTIMIZE__");
     }
     for (const auto& define : input.defines) {
@@ -1741,6 +1744,66 @@ Result<BuildSource> parse_source(const Json& entry, const std::filesystem::path&
     return source;
 }
 
+Result<CompilerRange> parse_compiler_range(const Json& entry, const std::string& module) {
+    const auto where = module + " compiler range";
+    if (!entry.is_object()) {
+        return Error{where + " entries must be objects"};
+    }
+    static const std::set<std::string> known = {"start", "end", "compiler", "optimize", "small_data", "auto_merge", "note"};
+    for (const auto& item : entry.items()) {
+        if (known.count(item.key()) == 0U) {
+            return Error{where + " has unknown key \"" + item.key() + "\""};
+        }
+    }
+    CompilerRange range;
+    auto start = json_address(entry, "start", where);
+    if (!start) {
+        return start.error();
+    }
+    auto end = json_address(entry, "end", where);
+    if (!end) {
+        return end.error();
+    }
+    if (!start.value() || !end.value()) {
+        return Error{where + " needs \"start\" and \"end\""};
+    }
+    range.start = *start.value();
+    range.end = *end.value();
+    if (range.end <= range.start) {
+        return Error{fmt::format("{} [0x{:08X}, 0x{:08X}) ends at or before its start", where, range.start, range.end)};
+    }
+    const std::pair<const char*, std::string*> strings[] = {{"compiler", &range.compiler},
+                                                            {"optimize", &range.optimize},
+                                                            {"small_data", &range.small_data},
+                                                            {"note", &range.note}};
+    for (const auto& [key, target] : strings) {
+        if (!entry.contains(key)) {
+            continue;
+        }
+        if (!entry.at(key).is_string()) {
+            return Error{where + " " + key + " must be a string"};
+        }
+        *target = entry.at(key).get<std::string>();
+    }
+    auto optimize = canonical_optimize(range.optimize);
+    if (!optimize) {
+        return optimize.error();
+    }
+    range.optimize = std::move(optimize.value());
+    auto small = canonical_small_data(range.small_data);
+    if (!small) {
+        return small.error();
+    }
+    range.small_data = std::move(small.value());
+    if (entry.contains("auto_merge")) {
+        if (!entry.at("auto_merge").is_boolean()) {
+            return Error{where + " auto_merge must be true or false"};
+        }
+        range.auto_merge = entry.at("auto_merge").get<bool>();
+    }
+    return range;
+}
+
 Result<BuildManifest> parse_build_manifest(std::string_view text, const std::filesystem::path& base) {
     auto json = parse_json(text, "build manifest");
     if (!json) {
@@ -1793,6 +1856,14 @@ Result<BuildManifest> parse_build_manifest(std::string_view text, const std::fil
     if (!json.value().contains("modules") || !json.value().at("modules").is_array() || json.value().at("modules").empty()) {
         return Error{where + " needs a non-empty modules array"};
     }
+    std::filesystem::path protected_ranges;
+    if (json.value().contains("protected_ranges")) {
+        const auto& value = json.value().at("protected_ranges");
+        if (!value.is_string() || value.get<std::string>().empty()) {
+            return Error{where + " protected_ranges must be a path"};
+        }
+        protected_ranges = resolve_against(base, value.get<std::string>());
+    }
     std::set<std::string> names;
     for (const auto& entry : json.value().at("modules")) {
         if (!entry.is_object()) {
@@ -1843,6 +1914,7 @@ Result<BuildManifest> parse_build_manifest(std::string_view text, const std::fil
         module.spec.relocs = resolve_against(base, relocs.value());
         module.spec.base = base_address.value();
         module.spec.gp = gp.value();
+        module.spec.protected_ranges = protected_ranges;
         if (entry.contains("compiler")) {
             if (!entry.at("compiler").is_string()) {
                 return Error{name.value() + " compiler must be a string"};
@@ -1879,6 +1951,24 @@ Result<BuildManifest> parse_build_manifest(std::string_view text, const std::fil
         }
         module.includes = std::move(module_includes.value());
         module.defines = std::move(module_defines.value());
+        if (entry.contains("compiler_ranges")) {
+            if (!entry.at("compiler_ranges").is_array()) {
+                return Error{name.value() + " compiler_ranges must be an array"};
+            }
+            for (const auto& range_entry : entry.at("compiler_ranges")) {
+                auto range = parse_compiler_range(range_entry, name.value());
+                if (!range) {
+                    return range.error();
+                }
+                for (const auto& other : module.compiler_ranges) {
+                    if (range.value().start < other.end && other.start < range.value().end) {
+                        return Error{fmt::format("{} compiler ranges [0x{:08X}, 0x{:08X}) and [0x{:08X}, 0x{:08X}) overlap",
+                                                 name.value(), other.start, other.end, range.value().start, range.value().end)};
+                    }
+                }
+                module.compiler_ranges.push_back(std::move(range.value()));
+            }
+        }
         if (entry.contains("sources")) {
             if (!entry.at("sources").is_array()) {
                 return Error{name.value() + " sources must be an array"};
@@ -1902,6 +1992,80 @@ Result<BuildManifest> load_build_manifest(const std::filesystem::path& path) {
         return text.error();
     }
     return parse_build_manifest(text.value(), path.parent_path());
+}
+
+Result<const CompilerRange*> find_compiler_range(const BuildModule& module, std::uint32_t start, std::uint32_t end) {
+    for (const auto& range : module.compiler_ranges) {
+        if (start >= range.end || end <= range.start) {
+            continue;
+        }
+        if (start < range.start || end > range.end) {
+            return Error{fmt::format("{} code [0x{:08X}, 0x{:08X}) crosses the edge of compiler range [0x{:08X}, 0x{:08X})",
+                                     module.spec.name, start, end, range.start, range.end)};
+        }
+        return &range;
+    }
+    return static_cast<const CompilerRange*>(nullptr);
+}
+
+Result<void> apply_compiler_ranges(BuildModule& module) {
+    if (module.compiler_ranges.empty() || module.sources.empty()) {
+        return {};
+    }
+    const auto code = load_delink_code_ranges(module.spec.delinks);
+    if (!code) {
+        return code.error();
+    }
+    // Same matching the linker uses for overrides: path with or without its
+    // extension, or a bare file name.
+    const auto stem = [](std::string key) {
+        key = forward_slashes(std::move(key));
+        while (key.rfind("./", 0) == 0) {
+            key.erase(0, 2);
+        }
+        const auto slash = key.find_last_of('/');
+        const auto dot = key.find_last_of('.');
+        if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+            key.resize(dot);
+        }
+        return key;
+    };
+    std::vector<std::string> stems;
+    stems.reserve(code.value().size());
+    for (const auto& owned : code.value()) {
+        stems.push_back(stem(owned.file));
+    }
+    for (auto& source : module.sources) {
+        const auto wanted = stem(source.delink);
+        const bool bare = wanted.find('/') == std::string::npos;
+        const CompilerRange* found = nullptr;
+        bool seen = false;
+        for (std::size_t index = 0; index < stems.size(); ++index) {
+            const auto& candidate = stems[index];
+            if (candidate != wanted) {
+                const auto slash = candidate.find_last_of('/');
+                if (!bare || slash == std::string::npos || candidate.compare(slash + 1U, std::string::npos, wanted) != 0) {
+                    continue;
+                }
+            }
+            const auto& owned = code.value()[index];
+            const auto range = find_compiler_range(module, owned.start, owned.end);
+            if (!range) {
+                return Error{source.delink + ": " + range.message()};
+            }
+            if (seen && range.value() != found) {
+                return Error{source.delink + " owns code in more than one compiler range"};
+            }
+            found = range.value();
+            seen = true;
+        }
+        if (found != nullptr) {
+            source.compiler = inherit_string(source.compiler, found->compiler, {});
+            source.optimize = inherit_string(source.optimize, found->optimize, {});
+            source.small_data = inherit_string(source.small_data, found->small_data, {});
+        }
+    }
+    return {};
 }
 
 std::string compile_cache_flags(const CompileInput& input) {
@@ -2211,6 +2375,9 @@ Result<std::string> compute_module_link_signature(const std::filesystem::path& d
 }
 
 Result<BuildReport> build_modules(const BuildRequest& request) {
+    for (const auto& module : request.manifest.modules) {
+        PSD_TRY(check_protected_ranges(module.spec));
+    }
     auto config = request.config.empty() ? load_default_psd_config() : load_psd_config(request.config);
     if (!config) {
         return config.error();
@@ -2292,9 +2459,12 @@ Result<BuildReport> build_modules(const BuildRequest& request) {
     std::vector<PendingCompile> pending;
     std::unordered_map<std::string, CacheDep> dep_memo;
 
-    for (const auto& module : request.manifest.modules) {
+    for (auto module : request.manifest.modules) {
         if (!selected_modules.empty() && selected_modules.find(module.spec.name) == selected_modules.end()) {
             continue;
+        }
+        if (const auto applied = apply_compiler_ranges(module); !applied) {
+            return applied.error();
         }
         const auto binary = read_binary_file(module.spec.binary);
         if (!binary) {

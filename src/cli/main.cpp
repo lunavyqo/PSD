@@ -439,6 +439,7 @@ int main(int argc, char** argv) {
     bool compile_o0 = false;
     bool compile_o1 = false;
     bool compile_o2 = false;
+    bool compile_o3 = false;
     bool compile_g0 = false;
     bool compile_g8 = false;
     auto* compile_cmd = exe->add_subcommand("compile", "Compile one .c file to a PsyQ object");
@@ -450,9 +451,10 @@ int main(int argc, char** argv) {
     compile_cmd->add_flag("-O0", compile_o0, "Pass -O0 to CC1PSX");
     compile_cmd->add_flag("-O1", compile_o1, "Pass -O1 to CC1PSX");
     compile_cmd->add_flag("-O2", compile_o2, "Pass -O2 to CC1PSX");
+    compile_cmd->add_flag("-O3", compile_o3, "Pass -O3 to CC1PSX");
     compile_cmd->add_flag("-G0", compile_g0, "Pass -G0 to CC1PSX");
     compile_cmd->add_flag("-G8", compile_g8, "Pass -G8 to CC1PSX");
-    compile_cmd->add_option("--optimize", compile_optimize, "O0, O1, or O2");
+    compile_cmd->add_option("--optimize", compile_optimize, "O0, O1, O2, or O3");
     compile_cmd->add_option("--small-data", compile_small, "G0 or G8");
     compile_cmd->add_option("--compiler", compile_profile, "Named compiler profile in psd.json");
     compile_cmd->add_option("--config", compile_config, "psd.json to read instead of the one next to psd");
@@ -487,12 +489,12 @@ int main(int argc, char** argv) {
     check_cmd->add_option("-c,--manifest", check_manifest, "Build manifest (default: build.json)");
     check_cmd->add_option("-s,--symbol", check_symbol, "Diff only this symbol");
     check_cmd->add_option("-C,--context", check_context, "Diff context lines");
-    check_cmd->add_option("--optimize", check_optimize, "Override optimization level (O0, O1, O2)");
+    check_cmd->add_option("--optimize", check_optimize, "Override optimization level (O0, O1, O2, O3)");
     check_cmd->add_option("--small-data", check_small, "Override small-data flag (G0, G8)");
     check_cmd->add_option("--compiler", check_compiler, "Override compiler profile from psd.json");
     check_cmd->add_option("--config", check_config, "psd.json override");
     check_cmd->add_flag("--delink", check_delink, "Force re-delinking before diffing");
-    check_cmd->add_flag("--probe", check_probe, "Probe O2/O1/O0 across configured compiler profiles");
+    check_cmd->add_flag("--probe", check_probe, "Probe O2/O3/O1/O0 across configured compiler profiles");
     check_cmd->add_flag("--verify", check_verify, "Link and verify the owning module against retail");
     check_cmd->add_flag("--json", check_json, "Print machine-readable JSON diff");
 
@@ -515,7 +517,7 @@ int main(int argc, char** argv) {
     slice_cmd->add_option("--count", slice_count, "Number of contiguous functions starting at --start");
     slice_cmd->add_option("--functions", slice_functions, "Override path to functions.txt");
     slice_cmd->add_option("--file", slice_file, "Custom C source path relative to manifest");
-    slice_cmd->add_option("--optimize", slice_optimize, "Per-source optimize override (O0, O1, O2)");
+    slice_cmd->add_option("--optimize", slice_optimize, "Per-source optimize override (O0, O1, O2, O3)");
     slice_cmd->add_option("--small-data", slice_small, "Per-source small_data override (G0, G8)");
     slice_cmd->add_flag("--dry-run", slice_dry_run, "Preview changes without modifying files");
     slice_cmd->add_flag("--no-extend", slice_no_extend, "Create a new .c file instead of extending an adjacent slice");
@@ -895,7 +897,7 @@ int main(int argc, char** argv) {
             return matched ? 0 : 1;
         }
         if (compile_cmd->parsed()) {
-            const int opt_count = (compile_o0 ? 1 : 0) + (compile_o1 ? 1 : 0) + (compile_o2 ? 1 : 0);
+            const int opt_count = (compile_o0 ? 1 : 0) + (compile_o1 ? 1 : 0) + (compile_o2 ? 1 : 0) + (compile_o3 ? 1 : 0);
             if (opt_count > 1 || (compile_g0 && compile_g8)) {
                 fmt::print(stderr, "exe compile accepts one optimization level and one small-data size\n");
                 return 2;
@@ -907,10 +909,12 @@ int main(int argc, char** argv) {
                 optimize = "-O1";
             } else if (compile_o2) {
                 optimize = "-O2";
+            } else if (compile_o3) {
+                optimize = "-O3";
             }
             if (!compile_optimize.empty()) {
                 if (!optimize.empty()) {
-                    fmt::print(stderr, "exe compile accepts one of -O0, -O1, -O2, or --optimize\n");
+                    fmt::print(stderr, "exe compile accepts one of -O0, -O1, -O2, -O3, or --optimize\n");
                     return 2;
                 }
                 const auto canonical = psd::canonical_optimize(compile_optimize);
@@ -1061,8 +1065,9 @@ int main(int argc, char** argv) {
             if (check_json) {
                 fmt::print("{}\n", psd::format_obj_diff_json(r.diff));
             } else {
-                fmt::print("[compile] {} ({}, {} {}) in {:.2f}s\n", r.source_key, r.module_name, r.optimize, r.small_data,
-                           r.compile_seconds);
+                const auto profile = r.compiler.empty() ? std::string{} : r.compiler + " ";
+                fmt::print("[compile] {} ({}, {}{} {}) in {:.2f}s\n", r.source_key, r.module_name, profile, r.optimize,
+                           r.small_data, r.compile_seconds);
                 fmt::print("{}", psd::format_obj_diff(r.diff, check_context));
             }
             if (r.verified) {
@@ -1113,6 +1118,9 @@ int main(int argc, char** argv) {
             fmt::print("Module:   {} (current slices: {})\n", r.module_name, r.existing_slices);
             fmt::print("Slice:    {}  .text [0x{:08X}, 0x{:08X})  ({} functions){}\n", r.source_file, r.start, r.end,
                        r.function_count, r.extended_existing ? "  [extended existing]" : "");
+            if (!r.settings.empty()) {
+                fmt::print("Compiler: {}\n", r.settings);
+            }
             fmt::print("New syms: {}", r.added_symbols.size());
             if (!r.added_cross_symbols.empty()) {
                 fmt::print(" (+{} cross-module)", r.added_cross_symbols.size());

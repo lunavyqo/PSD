@@ -1107,6 +1107,25 @@ Result<void> prepare_files(DelinkSet& set, const std::string& module) {
     return validate_files(set);
 }
 
+Result<void> check_protected_files(const DelinkSet& set, const std::vector<ProtectedRange>& ranges,
+                                   const std::string& module) {
+    for (const auto& range : ranges) {
+        const bool inside = std::any_of(set.sections.begin(), set.sections.end(), [&](const Section& section) {
+            return ranges_overlap(section.start, section.end, range.start, range.end);
+        });
+        if (!inside) {
+            return Error{range.origin + ": protected range " + hex_addr(range.start) + ".." + hex_addr(range.end) +
+                         " is outside every section of module " + module};
+        }
+    }
+    for (const auto& file : set.files) {
+        for (const auto& section : file.sections) {
+            PSD_TRY(check_protected_span(ranges, module + ": " + file.name + " " + section.name, section.start, section.end));
+        }
+    }
+    return {};
+}
+
 Result<LoadImage> load_image(const DelinkModuleSpec& spec) {
     const auto file = read_binary_file(spec.binary);
     if (!file) {
@@ -2164,6 +2183,108 @@ DelinkModuleCheck compare_linked(const std::string& name, const std::vector<std:
 
 }  // namespace
 
+Result<std::vector<ProtectedRange>> load_protected_ranges(const DelinkModuleSpec& spec) {
+    std::vector<ProtectedRange> ranges;
+    auto path = spec.protected_ranges;
+    std::error_code error;
+    if (path.empty()) {
+        if (spec.delinks.empty()) {
+            return ranges;
+        }
+        path = spec.delinks.parent_path() / "do-not-touch-ranges.txt";
+        if (!std::filesystem::exists(path, error) && !error) {
+            return ranges;
+        }
+    } else if (!std::filesystem::is_regular_file(path, error)) {
+        return Error{"protected ranges file " + path_to_utf8(path) + " was not found"};
+    }
+    const auto lines = source_lines(path);
+    if (!lines) {
+        return lines.error();
+    }
+    const auto binary = path_to_utf8(spec.binary.filename());
+    for (const auto& line : lines.value()) {
+        const auto tokens = split_tokens(std::string_view(line.text).substr(0, line.text.find('#')));
+        if (tokens.empty()) {
+            continue;
+        }
+        const auto where = loc(path, line.number);
+        if (tokens.size() != 3U) {
+            return Error{where + ": expected 'module start size'"};
+        }
+        const auto start = parse_u32(tokens[1]);
+        if (!start) {
+            return Error{where + ": " + start.message()};
+        }
+        const auto size = parse_u32(tokens[2]);
+        if (!size) {
+            return Error{where + ": " + size.message()};
+        }
+        if (size.value() == 0U) {
+            return Error{where + ": protected range is empty"};
+        }
+        if (size.value() > 0xFFFFFFFFU - start.value()) {
+            return Error{where + ": protected range overflows 32 bits"};
+        }
+        if (iequals(tokens[0], spec.name) || iequals(tokens[0], binary)) {
+            ranges.push_back(ProtectedRange{start.value(), start.value() + size.value(), where});
+        }
+    }
+    return ranges;
+}
+
+const ProtectedRange* find_protected_range(const std::vector<ProtectedRange>& ranges, std::uint32_t start,
+                                           std::uint32_t end) {
+    for (const auto& range : ranges) {
+        if (ranges_overlap(start, end, range.start, range.end)) {
+            return &range;
+        }
+    }
+    return nullptr;
+}
+
+Result<void> check_protected_span(const std::vector<ProtectedRange>& ranges, std::string_view owner, std::uint32_t start,
+                                  std::uint32_t end) {
+    const auto* range = find_protected_range(ranges, start, end);
+    if (range == nullptr) {
+        return {};
+    }
+    return Error{std::string(owner) + " " + hex_addr(start) + ".." + hex_addr(end) + " overlaps protected range " +
+                 hex_addr(range->start) + ".." + hex_addr(range->end) + " (" + range->origin +
+                 "). No source file may contain these bytes."};
+}
+
+Result<void> check_protected_ranges(const DelinkModuleSpec& spec) {
+    const auto ranges = load_protected_ranges(spec);
+    if (!ranges) {
+        return ranges.error();
+    }
+    if (ranges.value().empty()) {
+        return {};
+    }
+    const auto delinks = parse_delinks(spec.delinks);
+    if (!delinks) {
+        return delinks.error();
+    }
+    return check_protected_files(delinks.value(), ranges.value(), spec.name);
+}
+
+Result<std::vector<DelinkCodeRange>> load_delink_code_ranges(const std::filesystem::path& path) {
+    const auto delinks = parse_delinks(path);
+    if (!delinks) {
+        return delinks.error();
+    }
+    std::vector<DelinkCodeRange> ranges;
+    for (const auto& file : delinks.value().files) {
+        for (const auto& section : file.sections) {
+            if (section.kind == SectionKind::Code) {
+                ranges.push_back(DelinkCodeRange{file.name, section.start, section.end});
+            }
+        }
+    }
+    return ranges;
+}
+
 Result<DelinkOptions> load_delink_config(const std::filesystem::path& path) {
     const auto text = read_text(path);
     if (!text) {
@@ -2188,6 +2309,13 @@ Result<DelinkOptions> load_delink_config(const std::filesystem::path& path) {
             return Error{path_to_utf8(path) + " output must be a string"};
         }
         options.output = resolve_path(parent, json.at("output").get<std::string>());
+    }
+    std::filesystem::path protected_ranges;
+    if (json.contains("protected_ranges")) {
+        if (!json.at("protected_ranges").is_string() || json.at("protected_ranges").get<std::string>().empty()) {
+            return Error{path_to_utf8(path) + " protected_ranges must be a path"};
+        }
+        protected_ranges = resolve_path(parent, json.at("protected_ranges").get<std::string>());
     }
     std::set<std::string> names;
     for (const auto& entry : json.at("modules")) {
@@ -2242,6 +2370,7 @@ Result<DelinkOptions> load_delink_config(const std::filesystem::path& path) {
         spec.delinks = resolve_path(parent, delinks.value());
         spec.symbols = resolve_path(parent, symbols.value());
         spec.relocs = resolve_path(parent, relocs.value());
+        spec.protected_ranges = protected_ranges;
         options.modules.push_back(std::move(spec));
     }
     return options;
@@ -2276,6 +2405,11 @@ Result<DelinkReport> delink(const DelinkOptions& options) {
         if (!delinks) {
             return delinks.error();
         }
+        const auto guarded = load_protected_ranges(spec);
+        if (!guarded) {
+            return guarded.error();
+        }
+        PSD_TRY(check_protected_files(delinks.value(), guarded.value(), spec.name));
         auto prepared = prepare_files(delinks.value(), spec.name);
         if (!prepared) {
             return prepared.error();

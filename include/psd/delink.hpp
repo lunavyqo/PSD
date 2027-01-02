@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace psd {
@@ -22,6 +23,9 @@ struct DelinkModuleSpec {
     std::filesystem::path delinks;
     std::filesystem::path symbols;
     std::filesystem::path relocs;
+    // List of address ranges no source file may own. When empty,
+    // do-not-touch-ranges.txt beside the delinks file is used if it exists.
+    std::filesystem::path protected_ranges;
 };
 
 struct DelinkOptions {
@@ -49,6 +53,42 @@ struct DelinkModuleCheck {
     std::size_t mismatch_at = 0;
     std::size_t image_size = 0;
 };
+
+// Addresses [start, end) of one module that no source file may own.
+struct ProtectedRange {
+    std::uint32_t start = 0;
+    std::uint32_t end = 0;
+    // File and line that list the range.
+    std::string origin;
+};
+
+// Read the protected ranges of one module. Each line of the list is
+// "module start size", where module is the module name or its binary's file
+// name. '#' starts a comment.
+[[nodiscard]] Result<std::vector<ProtectedRange>> load_protected_ranges(const DelinkModuleSpec& spec);
+
+// The first protected range that overlaps [start, end), or nullptr.
+[[nodiscard]] const ProtectedRange* find_protected_range(const std::vector<ProtectedRange>& ranges, std::uint32_t start,
+                                                         std::uint32_t end);
+
+// Fail when [start, end) overlaps a protected range.
+[[nodiscard]] Result<void> check_protected_span(const std::vector<ProtectedRange>& ranges, std::string_view owner,
+                                                std::uint32_t start, std::uint32_t end);
+
+// Fail when any source file in the module's delinks.txt overlaps a protected
+// range. Symbols and relocations that point into one are allowed.
+[[nodiscard]] Result<void> check_protected_ranges(const DelinkModuleSpec& spec);
+
+// One code range a source file owns in delinks.txt.
+struct DelinkCodeRange {
+    std::string file;
+    std::uint32_t start = 0;
+    std::uint32_t end = 0;
+};
+
+// Read the code ranges each source file owns in delinks.txt. Files that own
+// only data are left out.
+[[nodiscard]] Result<std::vector<DelinkCodeRange>> load_delink_code_ranges(const std::filesystem::path& path);
 
 // Split linked images into relocatable PSYQ object files. delinks.txt names
 // the module sections and the source file that owns each range. symbols.txt

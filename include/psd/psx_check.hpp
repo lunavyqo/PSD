@@ -30,6 +30,10 @@ struct PsxCheck {
 [[nodiscard]] Result<PsxCheck> check_psx_assembly(const std::filesystem::path& assembly,
                                                   std::span<const std::uint8_t> executable);
 
+// The PSYLINK options for a command file. A file that includes more objects
+// than PSYLINK accepts by default gets a /n limit sized to fit them.
+[[nodiscard]] std::string psylink_options(std::string_view script);
+
 // Link a PSYLINK command file and return a flat image. Paths in the file are
 // relative to the file's directory. psd.json, next to the executable, names the
 // DOS or PsyQ 4.0 directory that contains PSYLINK.EXE. The linker writes a CPE

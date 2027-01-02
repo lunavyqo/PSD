@@ -133,6 +133,7 @@ add_executable(psd_tests
     tests/test_link_pack.cpp
     tests/test_build_config.cpp
     tests/test_exe_tools.cpp
+    tests/test_protected_ranges.cpp
     tests/test_manifest.cpp
     tests/test_extractor.cpp
     tests/test_verifier.cpp

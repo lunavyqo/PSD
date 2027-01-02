@@ -175,7 +175,7 @@ TEST_CASE("build manifests reject unknown optimization and remember source names
     const auto dir = psd::test::make_temp_dir("build-manifest");
     const auto bad = psd::parse_build_manifest(R"({
       "output": "out",
-      "optimize": "O3",
+      "optimize": "O9",
       "modules": [{
         "name": "main",
         "object": "main.exe",
@@ -234,6 +234,70 @@ TEST_CASE("build manifests reject unknown optimization and remember source names
 
     CHECK(psd::test::must(psd::canonical_optimize("-O1")) == "-O1");
     CHECK(psd::test::must(psd::canonical_small_data("0")) == "-G0");
+}
+
+TEST_CASE("compiler ranges supply settings for the code inside them") {
+    const auto dir = psd::test::make_temp_dir("compiler-ranges");
+    write_text(dir / "delinks.txt",
+               ".text start:0x80010000 end:0x80020000 kind:code align:4\n"
+               ".data start:0x80020000 end:0x80030000 kind:data align:4\n"
+               "src/game.c:\n"
+               "    .text start:0x80010000 end:0x80018000\n"
+               "src/lib.c:\n"
+               "    .data start:0x80020000 end:0x80020010\n"
+               "    .text start:0x80018000 end:0x80018040\n"
+               "src/own.c:\n"
+               "    .text start:0x80018040 end:0x80018080\n"
+               "src/table.c:\n"
+               "    .data start:0x80020010 end:0x80020020\n"
+               "src/cross.c:\n"
+               "    .text start:0x8001F000 end:0x80020000\n");
+    const auto parse = [&](const std::string& ranges, const std::string& sources) {
+        return psd::parse_build_manifest(R"({"optimize": "O2", "small_data": "G8", "modules": [{
+          "name": "main", "object": "main.exe", "delinks": "delinks.txt",
+          "symbols": "symbols.txt", "relocs": "relocs.txt",
+          "compiler_ranges": )" + ranges + R"(, "sources": )" + sources + "}]}",
+                                         dir);
+    };
+    const std::string lib = R"([{"start": "0x80018000", "end": "0x8001F800", "compiler": "old",
+                                 "optimize": "O3", "small_data": "G0", "auto_merge": false, "note": "library"}])";
+
+    auto manifest = psd::test::must(parse(lib, R"(["src/game.c", "src/lib.c",
+        {"file": "src/renamed.c", "delink": "own", "optimize": "O1"}, "src/table.c"])"));
+    auto& module = manifest.modules[0];
+    REQUIRE(module.compiler_ranges.size() == 1);
+    CHECK(module.compiler_ranges[0].start == 0x80018000U);
+    CHECK(module.compiler_ranges[0].end == 0x8001F800U);
+    CHECK_FALSE(module.compiler_ranges[0].auto_merge);
+    CHECK(module.compiler_ranges[0].note == "library");
+
+    psd::test::must(psd::apply_compiler_ranges(module));
+    CHECK(module.sources[0].compiler.empty());
+    CHECK(module.sources[0].optimize.empty());
+    CHECK(module.sources[1].compiler == "old");
+    CHECK(module.sources[1].optimize == "-O3");
+    CHECK(module.sources[1].small_data == "-G0");
+    CHECK(module.sources[2].compiler == "old");
+    CHECK(module.sources[2].optimize == "-O1");
+    CHECK(module.sources[3].compiler.empty());
+
+    auto crossing = psd::test::must(parse(lib, R"(["src/cross.c"])"));
+    const auto crossed = psd::apply_compiler_ranges(crossing.modules[0]);
+    REQUIRE_FALSE(crossed.ok());
+    CHECK(crossed.message().find("src/cross.c") != std::string::npos);
+
+    CHECK_FALSE(parse("{}", "[]").ok());
+    CHECK_FALSE(parse(R"([{"start": "0x80018000"}])", "[]").ok());
+    CHECK_FALSE(parse(R"([{"start": "0x80018000", "end": "0x80018000"}])", "[]").ok());
+    CHECK_FALSE(parse(R"([{"start": "0x80018000", "end": "0x80019000", "optimize": "O9"}])", "[]").ok());
+    CHECK_FALSE(parse(R"([{"start": "0x80018000", "end": "0x80019000", "optimise": "O3"}])", "[]").ok());
+    CHECK_FALSE(parse(R"([{"start": "0x80018000", "end": "0x80019000", "auto_merge": "no"}])", "[]").ok());
+    const auto overlap = parse(R"([{"start": "0x80018000", "end": "0x80019000"},
+                                   {"start": "0x80018FFC", "end": "0x8001A000"}])",
+                               "[]");
+    REQUIRE_FALSE(overlap.ok());
+    CHECK(overlap.message().find("overlap") != std::string::npos);
+    CHECK(parse(R"([{"start": "0x80018000", "end": "0x80019000"}, {"start": "0x80019000", "end": "0x8001A000"}])", "[]").ok());
 }
 
 TEST_CASE("compile cache rebuilds when content changes and skips a timestamp touch") {
@@ -367,7 +431,7 @@ TEST_CASE("compile and build commands validate arguments before running tools") 
     CHECK(psd::test::run_psd({L"exe", L"compile"}).code == 2);
     CHECK(psd::test::run_psd({L"exe", L"build"}).code == 2);
     CHECK(psd::test::run_psd({L"exe", L"link"}).code == 2);
-    const auto optimize = psd::test::run_psd({L"exe", L"compile", L"src.c", L"-o", L"out.obj", L"--optimize", L"O3"});
+    const auto optimize = psd::test::run_psd({L"exe", L"compile", L"src.c", L"-o", L"out.obj", L"--optimize", L"O9"});
     CHECK(optimize.code == 2);
     CHECK(optimize.output.find("O1") != std::string::npos);
 
@@ -425,6 +489,17 @@ TEST_CASE("compile and build commands validate arguments before running tools") 
                                             L"-O0", L"-G8", L"--config", (dir / "empty.json").wstring()});
     CHECK(o0_cli.code == 1);
     CHECK(o0_cli.output.find("CPPPSX") != std::string::npos);
+
+    CHECK(psd::test::must(psd::canonical_optimize("O3")) == "-O3");
+    auto o3_input = o0_input;
+    o3_input.optimize = "-O3";
+    const auto o3_plan = psd::test::must(psd::plan_compile(comp, o3_input));
+    CHECK(o3_plan.steps[0].arguments.find("-D__OPTIMIZE__") != std::string::npos);
+    CHECK(o3_plan.steps[1].arguments.find("-O3") != std::string::npos);
+    const auto o3_cli = psd::test::run_psd({L"exe", L"compile", (dir / "main.c").wstring(), L"-o", (dir / "main.obj").wstring(),
+                                            L"-O3", L"-G0", L"--config", (dir / "empty.json").wstring()});
+    CHECK(o3_cli.code == 1);
+    CHECK(o3_cli.output.find("CPPPSX") != std::string::npos);
 
     const auto build_help = psd::test::run_psd({L"exe", L"build", L"--help"});
     CHECK(build_help.code == 0);
