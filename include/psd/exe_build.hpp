@@ -76,6 +76,19 @@ struct BuildSource {
     std::vector<std::string> defines;
 };
 
+// Compiler settings for sources whose code lies in [start, end).
+struct CompilerRange {
+    std::uint32_t start = 0;
+    std::uint32_t end = 0;
+    std::string compiler;
+    std::string optimize;
+    std::string small_data;
+    // When false, exe slice and exe merge leave adjacent files separate.
+    bool auto_merge = true;
+    // Shown by exe context for functions in this range.
+    std::string note;
+};
+
 struct BuildModule {
     DelinkModuleSpec spec;
     std::string compiler;
@@ -83,6 +96,7 @@ struct BuildModule {
     std::string small_data;
     std::vector<std::filesystem::path> includes;
     std::vector<std::string> defines;
+    std::vector<CompilerRange> compiler_ranges;
     std::vector<BuildSource> sources;
 };
 
@@ -172,6 +186,15 @@ struct BuildRequest {
 
 [[nodiscard]] Result<BuildManifest> parse_build_manifest(std::string_view text, const std::filesystem::path& base);
 [[nodiscard]] Result<BuildManifest> load_build_manifest(const std::filesystem::path& path);
+
+// The compiler range that holds [start, end), or nullptr when none does.
+// Code that crosses the edge of a range is an error.
+[[nodiscard]] Result<const CompilerRange*> find_compiler_range(const BuildModule& module, std::uint32_t start,
+                                                               std::uint32_t end);
+
+// Fill each source's unset compiler, optimize, and small_data from the
+// compiler range that holds its code in delinks.txt.
+[[nodiscard]] Result<void> apply_compiler_ranges(BuildModule& module);
 
 [[nodiscard]] std::string compile_cache_flags(const CompileInput& input);
 [[nodiscard]] CacheAction judge_cache(const CacheRecord* saved, const CacheObservation& now);

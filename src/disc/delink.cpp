@@ -2164,6 +2164,22 @@ DelinkModuleCheck compare_linked(const std::string& name, const std::vector<std:
 
 }  // namespace
 
+Result<std::vector<DelinkCodeRange>> load_delink_code_ranges(const std::filesystem::path& path) {
+    const auto delinks = parse_delinks(path);
+    if (!delinks) {
+        return delinks.error();
+    }
+    std::vector<DelinkCodeRange> ranges;
+    for (const auto& file : delinks.value().files) {
+        for (const auto& section : file.sections) {
+            if (section.kind == SectionKind::Code) {
+                ranges.push_back(DelinkCodeRange{file.name, section.start, section.end});
+            }
+        }
+    }
+    return ranges;
+}
+
 Result<DelinkOptions> load_delink_config(const std::filesystem::path& path) {
     const auto text = read_text(path);
     if (!text) {

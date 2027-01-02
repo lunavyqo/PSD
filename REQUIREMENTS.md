@@ -47,7 +47,7 @@ Each module needs `name`, `object` (the PS-X EXE or raw image), `delinks`, `symb
 
 `psd exe link` runs PSYLINK on a delink, or on a `.lnk` script passed with `--script`, and writes a PS-X EXE or a raw overlay. `--override name=compiled.obj` may be repeated. The name matches an `include` path, that path without its extension, or a bare file name, so `src/main.c` replaces `include src/main.obj`. A `--override` value with no `=` is a directory, and an include is replaced when that relative path exists there. `-o` is the PS-X EXE, the raw overlay, or a directory when more than one module is linked. The PS-X EXE keeps the 2048-byte header of the reference executable, checks the linked load address against that header, and pads the payload to a multiple of 2048 bytes. `--base` on a script, or a reference file that is not a PS-X EXE, writes the load image with no header. `--verify` compares the result byte for byte and names the first offset that differs. The command exits 0 when the write succeeds and the verification matches, 1 when the tools fail or the bytes differ, and 2 when the arguments are incomplete.
 
-`psd exe compile src/main.c -o build/main.obj` runs the configured preprocessor, `CC1PSX`, and `ASPSX`. For DOS PsyQ, the source is staged as `src.c`, `CPPPSX.EXE` receives its arguments via `cpp.rsp` (with positional `src.c src.i` and forward-slash `-I` paths), and `GO32.EXE` is located on `PATH` from the `psyq` directory. `-I` and `-D` are repeated. `-O1`, `-O2`, `--optimize`, `-G0`, `-G8`, and `--small-data` select the compiler flags. `--compiler` selects a profile. `--config` selects a `psd.json` other than the one next to the executable.
+`psd exe compile src/main.c -o build/main.obj` runs the configured preprocessor, `CC1PSX`, and `ASPSX`. For DOS PsyQ, the source is staged as `src.c`, `CPPPSX.EXE` receives its arguments via `cpp.rsp` (with positional `src.c src.i` and forward-slash `-I` paths), and `GO32.EXE` is located on `PATH` from the `psyq` directory. `-I` and `-D` are repeated. `-O0`, `-O1`, `-O2`, `-O3`, `--optimize`, `-G0`, `-G8`, and `--small-data` select the compiler flags. `--compiler` selects a profile. `--config` selects a `psd.json` other than the one next to the executable.
 
 `psd exe build build.json` reads a manifest, delinks every module once, compiles each `.c` file whose source, headers, flags, or compiler changed, links the compiled objects in place of the delinked ones, and compares each result to its retail binary. Overlays are linked from those same linker scripts, so a relocation into another module still resolves. The cache is `cache.json` in the build directory. `-o` overrides the manifest `output` directory. `--diff` prints an object diff when a module does not match. The command exits 0 when every module matches, 1 when a compile, link, or comparison fails, and 2 when the manifest or the arguments are not usable.
 
@@ -68,6 +68,9 @@ A build manifest looks like this. Paths are relative to the manifest. `delink` d
       "delinks": "delinks.txt",
       "symbols": "symbols.txt",
       "relocs": "relocs.txt",
+      "compiler_ranges": [
+        {"start": "0x80020000", "end": "0x80040000", "compiler": "psyq35", "optimize": "O3", "small_data": "G0", "auto_merge": false}
+      ],
       "sources": [
         {"file": "src/main.c", "compiler": "psyq35", "optimize": "O1"}
       ]
@@ -76,4 +79,6 @@ A build manifest looks like this. Paths are relative to the manifest. `delink` d
 }
 ```
 
-`optimize` is `O1` or `O2`. `small_data` is `G0` or `G8`. A source entry can be a path or an object. Only `.c` files are compiled. `includes` and `defines` on a source are added to the module and manifest lists. `compiler`, `optimize`, and `small_data` on a source replace the module value, which replaces the manifest value.
+`optimize` is `O0`, `O1`, `O2`, or `O3`. `small_data` is `G0` or `G8`. A source entry can be a path or an object. Only `.c` files are compiled. `includes` and `defines` on a source are added to the module and manifest lists. `compiler`, `optimize`, and `small_data` on a source replace the module value, which replaces the manifest value.
+
+`compiler_ranges` on a module gives compiler settings to every source whose code in `delinks.txt` lies between `start` and `end`. `end` is exclusive. A range can set `compiler`, `optimize`, and `small_data`. A value on the source replaces the range value, and the range value replaces the module value. Ranges in one module cannot overlap, and a source cannot cross the edge of a range. `psd exe build`, `psd exe unit`, `psd exe slice`, `psd exe merge`, and `psd exe context` all use these ranges. `"auto_merge": false` stops `psd exe slice` and `psd exe merge` from joining adjacent files in the range on their own, which suits prebuilt libraries and `-O3` code. `psd exe slice --file` still extends a named neighbor. `note` is text that `psd exe context` shows for functions in the range.

@@ -50,6 +50,17 @@ struct DelinkModuleCheck {
     std::size_t image_size = 0;
 };
 
+// One code range a source file owns in delinks.txt.
+struct DelinkCodeRange {
+    std::string file;
+    std::uint32_t start = 0;
+    std::uint32_t end = 0;
+};
+
+// Read the code ranges each source file owns in delinks.txt. Files that own
+// only data are left out.
+[[nodiscard]] Result<std::vector<DelinkCodeRange>> load_delink_code_ranges(const std::filesystem::path& path);
+
 // Split linked images into relocatable PSYQ object files. delinks.txt names
 // the module sections and the source file that owns each range. symbols.txt
 // names the symbols. relocs.txt names the instructions and pointers that the

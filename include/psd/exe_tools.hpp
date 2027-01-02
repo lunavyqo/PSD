@@ -44,6 +44,7 @@ struct ProbeRow {
 struct CheckUnitReport {
     std::string module_name;
     std::string source_key;
+    std::string compiler;
     std::string optimize;
     std::string small_data;
     bool delinked = false;
@@ -77,6 +78,8 @@ struct ScaffoldSliceRequest {
 struct ScaffoldSliceReport {
     std::string module_name;
     std::string source_file;
+    // Effective compiler settings, filled when the module has compiler ranges.
+    std::string settings;
     std::uint32_t start = 0;
     std::uint32_t end = 0;
     std::size_t existing_slices = 0;
